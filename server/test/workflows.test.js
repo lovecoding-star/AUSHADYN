@@ -292,6 +292,31 @@ test('MongoDB workflows enforce inventory audit, transfer reconciliation, role s
     const rejectedTransfer = historyResponse.body.find(item => item.transferId === rejected.body.transferId)
     assert.equal(rejectedTransfer.status, 'Rejected')
     assert.equal(rejectedTransfer.history[0].actor, 'Test Administrator')
+
+    const regeneratedAgain = await request(app).post('/api/redistribution/generate')
+      .set(auth(tokens.admin)).send({})
+    const zeroReceiptRecommendation = regeneratedAgain.body.data.find(item => item.sourceFacilityId === ids.sourceFacility
+      && item.destinationFacilityId === ids.destinationFacility
+      && item.medicineId === ids.medicine)
+    assert.ok(zeroReceiptRecommendation, 'expected a recommendation for the remaining destination shortage')
+    const zeroReceiptApproval = await request(app).post(`/api/redistribution/${zeroReceiptRecommendation.id}/approve`)
+      .set(auth(tokens.admin)).send({})
+    assert.equal(zeroReceiptApproval.status, 200, zeroReceiptApproval.text)
+    const zeroReceiptTransferId = zeroReceiptApproval.body.transferId
+    const zeroDispatch = await request(app).post(`/api/transfers/${zeroReceiptTransferId}/dispatch`)
+      .set(auth(tokens.source)).send({
+        dispatchedQuantity: zeroReceiptApproval.body.quantity,
+        dispatchReference: 'DISPATCH-ZERO-RECEIPT-001',
+      })
+    assert.equal(zeroDispatch.status, 200, zeroDispatch.text)
+    const zeroReceipt = await request(app).post(`/api/transfers/${zeroReceiptTransferId}/receive`)
+      .set(auth(tokens.destination)).send({
+        receivedQuantity: 0,
+        discrepancyReason: 'The shipment was lost before reaching the facility',
+      })
+    assert.equal(zeroReceipt.status, 200, zeroReceipt.text)
+    assert.equal(zeroReceipt.body.receivedQuantity, 0)
+    assert.equal((await Inventory.findOne({ sourceTransferId: zeroReceiptTransferId }).lean()).quantityAvailable, 0)
   })
 
   await t.test('reports apply inclusive date, facility and medicine filters', async () => {
