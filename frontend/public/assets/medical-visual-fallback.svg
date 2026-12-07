@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="700" viewBox="0 0 1200 700" role="img" aria-labelledby="title">
+  <title id="title">AUSHADYN healthcare supply illustration</title>
+  <defs>
+    <linearGradient id="bg" x1="0" x2="1" y1="0" y2="1">
+      <stop offset="0" stop-color="#101b3f"/>
+      <stop offset="1" stop-color="#1b6284"/>
+    </linearGradient>
+    <linearGradient id="card" x1="0" x2="1" y1="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#dcecff"/>
+    </linearGradient>
+  </defs>
+  <rect width="1200" height="700" fill="url(#bg)"/>
+  <circle cx="940" cy="170" r="220" fill="#22d3ee" opacity=".14"/>
+  <circle cx="190" cy="650" r="280" fill="#8b5cf6" opacity=".12"/>
+  <g transform="translate(390 130)">
+    <rect x="0" y="0" width="420" height="430" rx="34" fill="url(#card)" opacity=".97"/>
+    <path d="M206 83h38v74h74v38h-74v74h-38v-74h-74v-38h74z" fill="#2563eb"/>
+    <rect x="78" y="305" width="264" height="18" rx="9" fill="#aab9d1"/>
+    <rect x="112" y="345" width="196" height="18" rx="9" fill="#c1ccdc"/>
+  </g>
+  <g fill="#fff" opacity=".85">
+    <circle cx="300" cy="235" r="8"/><circle cx="930" cy="465" r="8"/><circle cx="884" cy="290" r="5"/>
+  </g>
+</svg>
