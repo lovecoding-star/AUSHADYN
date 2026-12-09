@@ -1,0 +1,25 @@
+services:
+  - type: web
+    name: aushadyn-api
+    runtime: node
+    region: singapore
+    rootDir: server
+    buildCommand: npm install
+    startCommand: node src/server.js
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: 10000
+      - key: MONGODB_URI
+        sync: false          # set in Render dashboard — paste your Atlas URI
+      - key: JWT_SECRET
+        generateValue: true  # Render auto-generates a secure random value
+      - key: JWT_EXPIRES_IN
+        value: 1h
+      - key: CORS_ORIGINS
+        sync: false          # set after deploying frontend — e.g. https://aushadyn.vercel.app
+      - key: FRONTEND_URL
+        sync: false          # same as CORS_ORIGINS value
+      - key: PASSWORD_RESET_MODE
+        value: development
