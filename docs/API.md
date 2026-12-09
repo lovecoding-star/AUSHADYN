@@ -13,8 +13,12 @@ Base URL: `http://127.0.0.1:4000/api`. All endpoints except health, login, regis
 - `GET /users` — administrator-only search and role/facility/active filters.
 - `POST /users` — administrator creates an account; facility managers must be assigned to an active facility.
 - `PUT /users/:userId` — administrator changes account details, role, active state or facility. A user's sessions are revoked when access changes; an administrator cannot elevate or deactivate their own account, and the last active administrator cannot be removed.
-- `POST /auth/password-reset/request` — `{ "email": "..." }`; available only when development reset mode is explicitly enabled. The one-time link is logged to the API console, not emailed or returned in the response.
-- `POST /auth/password-reset/confirm` — `{ "token": "...", "password": "..." }`; consumes a valid, unexpired development reset link.
+- `POST /auth/password-reset/request` — `{ "email": "..." }`; requests a six-digit OTP. Returns a generic response with `expiresInSeconds: 300` and `resendAfterSeconds: 60` to avoid revealing account existence.
+- `POST /auth/password-reset/resend` — `{ "email": "..." }`; issues a replacement OTP after the 60-second cooldown, invalidating the previous code.
+- `POST /auth/password-reset/verify` — `{ "email": "...", "otp": "123456" }`; validates a live OTP and returns a single-use, 10-minute `resetToken`.
+- `POST /auth/password-reset/confirm` — `{ "resetToken": "...", "password": "..." }`; updates the password only when the server-issued verification grant is valid. Passwords require at least 12 characters and reset revokes existing sessions.
+
+Recovery codes expire after 5 minutes, allow at most 5 incorrect attempts, and are stored as an HMAC hash. Request/resend endpoints are limited to 10 calls per 15 minutes per IP. Email is delivered through Resend; configure `EMAIL_PROVIDER=resend`, `RESEND_API_KEY`, and `EMAIL_FROM` on the API server. A verified sender domain is required. Without working email configuration, the generic request response is still returned but no code is issued.
 
 Logout is performed by clearing the client token. Tokens expire; there is no refresh or per-token revocation list. Password changes, deactivation, role changes and facility reassignment increment the account session version, invalidating that user's existing tokens.
 
@@ -48,6 +52,19 @@ Facility managers receive notifications associated with their assigned facility;
 
 Report dates are inclusive UTC calendar days. The report type determines the filtered event date: inventory audit occurrence, consumption date, saved forecast generation, batch expiry date, or any recorded transfer lifecycle timestamp. Dates default to the latest 30 days and ranges are limited to five years. Facility managers are restricted to their assigned facility. Medicine filtering is available for all report types.
 
+## India Intelligence
+
+- `GET /intelligence/locations/states` — active Indian states/UTs visible to the signed-in user.
+- `GET /intelligence/locations/districts?stateId=<ObjectId>` — district catalog entries within a selected state.
+- `GET /intelligence/locations/cities?stateId=<ObjectId>&districtId=<ObjectId>` — cities represented by permitted facilities.
+- `GET /intelligence/summary?stateId=<ObjectId>&districtId=<ObjectId>&city=<name>&page=1&limit=100` — paginated facilities, regional inventory/risk metrics and redistribution opportunities.
+- `GET /intelligence/facilities/:facilityId` — facility inventory, calculated stockout intelligence, expiry batches, procurement requirements and redistribution opportunities.
+- `GET /intelligence/compare?leftStateId=<ObjectId>&leftDistrictId=<ObjectId>&rightStateId=<ObjectId>&rightDistrictId=<ObjectId>` — compares actual records for two permitted regions.
+
+Facility-manager requests are constrained to the assigned facility in the backend. Facilities without usable coordinates remain visible in lists but are not rendered as map markers. The India district catalog is loaded by the additive geography migration. City options come from actual permitted facility records, not a worldwide city gazetteer. An empty region returns a successful zero-result summary.
+
+The map defaults to Esri World Imagery satellite tiles and can switch to OpenStreetMap streets. Satellite imagery is a periodically updated basemap, not a live video or real-time imagery feed. Configure optional tile URL overrides with `VITE_SATELLITE_TILE_URL` and `VITE_MAP_TILE_URL`; retain the selected provider's attribution and usage terms.
+
 Only administrators can approve or reject redistribution and procurement recommendations. Redistribution has a staged lifecycle:
 
 1. Generate a recommendation and review it.
@@ -63,6 +80,8 @@ List endpoints accept `page` (default `1`) and `limit` (default `100`, maximum `
 ## Health
 
 - `GET /health` — reports API and MongoDB connection status; returns 503 while the database is unavailable.
+
+The additive geography migration is run from `server` with `npm run migrate:geography`. Use `npm run migrate:geography -- --dry-run` to capture counts and preview changes without writing records or creating indexes. It loads the India state/UT and district reference catalogs, and links only known legacy demo facilities to Maharashtra. It does not reset collections or invent facility city/district assignments.
 
 ## Error shape
 

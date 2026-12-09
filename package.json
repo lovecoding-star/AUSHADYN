@@ -4,7 +4,7 @@
   "private": true,
   "description": "AUSHADYN — AI-Powered Medicine Supply Intelligence Platform",
   "scripts": {
-    "dev": "concurrently --kill-others --names \"server,client\" --prefix-colors \"cyan,magenta\" \"npm run dev --prefix server\" \"npm run dev --prefix frontend\"",
+    "dev": "concurrently --kill-others --names \"server,client\" --prefix-colors \"cyan,magenta\" \"npm start --prefix server\" \"npm run dev --prefix frontend\"",
     "start": "npm run start --prefix server",
     "build": "npm run build --prefix frontend",
     "install:all": "npm install && npm install --prefix server && npm install --prefix frontend",

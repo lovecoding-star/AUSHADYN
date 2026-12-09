@@ -21,5 +21,9 @@ services:
         sync: false          # set after deploying frontend — e.g. https://aushadyn.vercel.app
       - key: FRONTEND_URL
         sync: false          # same as CORS_ORIGINS value
-      - key: PASSWORD_RESET_MODE
-        value: development
+      - key: EMAIL_PROVIDER
+        value: resend
+      - key: RESEND_API_KEY
+        sync: false          # set a private Resend API key in the Render dashboard
+      - key: EMAIL_FROM
+        sync: false          # use an address on a verified Resend sender domain

@@ -1,17 +1,20 @@
-import { useEffect, useMemo, useState } from 'react'
-import { Navigate, NavLink, Route, Routes, useNavigate, useSearchParams } from 'react-router-dom'
-import { motion } from 'framer-motion'
+import { Fragment, Suspense, lazy, useEffect, useMemo, useState } from 'react'
+import { Navigate, NavLink, Route, Routes, useNavigate } from 'react-router-dom'
 import {
   Activity, AlertTriangle, ArrowRight, Bell, Boxes, Building2, CalendarClock, ChevronDown,
   ChevronLeft, ChevronRight, CircleUserRound, Clock3, Cross, Download,
   LayoutDashboard, Menu, Moon, Route as RouteIcon, Search,
-  Settings, Shield, ShieldCheck, Sun, Truck, TrendingUp, X, History, KeyRound, Pencil, Trash2, UserPlus,
+  MapPinned, Settings, Shield, ShieldCheck, Sun, Truck, TrendingUp, X, History, KeyRound, Pencil, Trash2, UserPlus,
+  Eye, EyeOff,
 } from 'lucide-react'
-import {
-  Area, AreaChart, Bar, BarChart, CartesianGrid, Cell, Pie, PieChart,
-  ResponsiveContainer, Tooltip, XAxis, YAxis,
-} from 'recharts'
 import './App.css'
+
+const DashboardDemandChart = lazy(() => import('./components/Charts').then(module => ({ default: module.DashboardDemandChart })))
+const InventoryHealthChart = lazy(() => import('./components/Charts').then(module => ({ default: module.InventoryHealthChart })))
+const FacilityInventoryChart = lazy(() => import('./components/Charts').then(module => ({ default: module.FacilityInventoryChart })))
+const PredictionTrendChart = lazy(() => import('./components/Charts').then(module => ({ default: module.PredictionTrendChart })))
+const ProcurementChart = lazy(() => import('./components/Charts').then(module => ({ default: module.ProcurementChart })))
+const IntelligenceMap = lazy(() => import('./components/IntelligenceMap'))
 
 const API = (import.meta.env.VITE_API_URL || 'http://127.0.0.1:4000/api').replace(/\/$/, '')
 
@@ -21,6 +24,13 @@ function storedToken() {
 
 function storedRole() {
   return localStorage.getItem('mediguard-role') || sessionStorage.getItem('mediguard-role')
+}
+
+// A demo account is defined as the seeded admin@aushadyn.demo address.
+// This is used purely for display labelling — backend auth and data access
+// remain role-enforced regardless of this flag.
+function isDemoEmail(email: string | null | undefined) {
+  return email === 'admin@aushadyn.demo'
 }
 
 function storedSafetyThreshold() {
@@ -107,11 +117,14 @@ type Notification = { id: string; title: string; message: string; severity: stri
 type Facility = {
   id: string; name: string; type: string; location: string; status: string
   address?: string; city?: string; state?: string; postalCode?: string
+  stateId?: string | null; districtId?: string | null
+  latitude?: number; longitude?: number
   phone?: string; email?: string
 }
 type FacilityDraft = {
   facilityName: string; facilityType: string; address: string; city: string
-  state: string; postalCode: string; phone: string; email: string
+  stateId: string; districtId: string; latitude: string; longitude: string
+  postalCode: string; phone: string; email: string
   status: 'active' | 'inactive' | 'maintenance'
 }
 type CurrentUser = { id: string; email: string; fullName: string; role: 'admin' | 'facilityManager'; facilityId: string | null; facilityName: string | null }
@@ -151,6 +164,38 @@ type ReportSummary = {
   reportType: string; startDate: string; endDate: string; total: number
   truncated: boolean; rows: Array<Record<string, string | number | null>>
 }
+type IntelligenceFacility = {
+  id: string; facilityId: string; name: string; type: string; address: string
+  city: string; state: string; postalCode: string; status: string
+  recordStatus: 'verified' | 'unverified' | 'simulated'
+  location: { latitude: number; longitude: number } | null
+  metrics: {
+    totalInventory: number; inventoryRecords: number; medicines: number
+    critical: number; high: number; minimumDaysUntilStockout: number | null
+    expiringBatches: number; expiringUnits: number; procurementQuantity: number
+    procurementRequirements: number; surplusQuantity: number
+  }
+}
+type IntelligenceSummary = {
+  pagination: { page: number; limit: number; total: number; pages: number }
+  regional: { totalInventory: number; critical: number; high: number; expiringUnits: number; surplusQuantity: number; procurementQuantity: number; redistributionOpportunities: number }
+  facilities: IntelligenceFacility[]
+}
+type IntelligenceComparison = {
+  left: { facilities: number; regional: { totalInventory: number; critical: number; high: number; surplusQuantity: number; procurementQuantity: number; redistributionOpportunities: number } }
+  right: { facilities: number; regional: { totalInventory: number; critical: number; high: number; surplusQuantity: number; procurementQuantity: number; redistributionOpportunities: number } }
+}
+type IntelligenceDetail = {
+  facility: IntelligenceFacility
+  medicines: Array<{
+    medicineId: string; medicine: string; genericName: string; unit: string
+    currentStock: number; expiredStock: number; dailyDemand: number
+    daysUntilStockout: number | null; stockoutDate: string | null; risk: string
+    explanation: string; batches: Array<{ id: string; batchNumber: string; quantityAvailable: number; expiryDate: string }>
+  }>
+  procurement: Array<{ id: string; medicineId: string; quantity: number; status: string; requiredDate: string | null; explanation: string }>
+  redistribution: Array<{ id: string; sourceFacilityId: string; destinationFacilityId: string; medicineId: string; quantity: number; status: string; explanation: string }>
+}
 
 function useData<T>(path: string) {
   const [revision, setRevision] = useState(0)
@@ -175,6 +220,40 @@ function useData<T>(path: string) {
     loading: !current || result.loading,
     error: current ? result.error : '',
     reload: () => setRevision(value => value + 1),
+  }
+}
+
+function useOptionalData<T>(path: string | null) {
+  const [result, setResult] = useState<{ key: string; data: T[]; loading: boolean; error: string }>({ key: '', data: [], loading: false, error: '' })
+  useEffect(() => {
+    if (!path) return
+    let active = true
+    apiRequest<T[]>(path)
+      .then(data => { if (active) setResult({ key: path, data, loading: false, error: '' }) })
+      .catch(error => { if (active) setResult({ key: path, data: [], loading: false, error: error instanceof Error ? error.message : 'Could not load data' }) })
+    return () => { active = false }
+  }, [path])
+  return {
+    data: result.key === path ? result.data : [],
+    loading: Boolean(path) && (result.key !== path || result.loading),
+    error: result.key === path ? result.error : '',
+  }
+}
+
+function useOptionalResource<T>(path: string | null) {
+  const [result, setResult] = useState<{ key: string; data: T | null; loading: boolean; error: string }>({ key: '', data: null, loading: false, error: '' })
+  useEffect(() => {
+    if (!path) return
+    let active = true
+    apiRequest<T>(path)
+      .then(data => { if (active) setResult({ key: path, data, loading: false, error: '' }) })
+      .catch(error => { if (active) setResult({ key: path, data: null, loading: false, error: error instanceof Error ? error.message : 'Could not load data' }) })
+    return () => { active = false }
+  }, [path])
+  return {
+    data: result.key === path ? result.data : null,
+    loading: Boolean(path) && (result.key !== path || result.loading),
+    error: result.key === path ? result.error : '',
   }
 }
 
@@ -439,92 +518,171 @@ function Register() {
 }
 
 function ForgotPassword() {
+  const [step, setStep] = useState<'email' | 'otp' | 'password' | 'success'>('email')
   const [email, setEmail] = useState('')
+  const [otp, setOtp] = useState('')
+  const [resetToken, setResetToken] = useState('')
+  const [password, setPassword] = useState('')
+  const [confirmPassword, setConfirmPassword] = useState('')
+  const [showPassword, setShowPassword] = useState(false)
+  const [showConfirmPassword, setShowConfirmPassword] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [message, setMessage] = useState('')
-  const submit = async (event: React.FormEvent<HTMLFormElement>) => {
+  const [otpExpiresAt, setOtpExpiresAt] = useState<number | null>(null)
+  const [resendAvailableAt, setResendAvailableAt] = useState<number | null>(null)
+  const [now, setNow] = useState(0)
+
+  useEffect(() => {
+    if (step !== 'otp') return
+    const timer = window.setInterval(() => setNow(Date.now()), 1000)
+    return () => window.clearInterval(timer)
+  }, [step])
+
+  const secondsLeft = otpExpiresAt ? Math.max(0, Math.ceil((otpExpiresAt - now) / 1000)) : 0
+  const resendSecondsLeft = resendAvailableAt ? Math.max(0, Math.ceil((resendAvailableAt - now) / 1000)) : 0
+  const formatCountdown = (seconds: number) => `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`
+
+  const requestOtp = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault()
     setError('')
     setMessage('')
     setBusy(true)
     try {
-      const result = await apiRequest<{ message: string }>('auth/password-reset/request', {
+      const result = await apiRequest<{ message: string; expiresInSeconds: number; resendAfterSeconds: number }>('auth/password-reset/request', {
         method: 'POST',
         body: JSON.stringify({ email }),
       })
       setMessage(result.message)
+      setOtp('')
+      setResetToken('')
+      const requestedAt = Date.now()
+      setOtpExpiresAt(requestedAt + result.expiresInSeconds * 1000)
+      setResendAvailableAt(requestedAt + result.resendAfterSeconds * 1000)
+      setNow(requestedAt)
+      setStep('otp')
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : 'Password recovery is unavailable')
     } finally {
       setBusy(false)
     }
   }
-  return (
-    <AuthFrame>
-      <div className="login-card auth-card">
-        <div className="login-mobile-logo"><Logo /></div>
-        <div className="eyebrow">ACCOUNT RECOVERY</div>
-        <h2>Forgot password?</h2>
-        <p>Request a one-time development reset link for your account.</p>
-        <form onSubmit={submit}>
-          <label>Email address<input type="email" autoComplete="email" value={email} onChange={event => setEmail(event.target.value)} required /></label>
-          {error && <div className="form-error" role="alert">{error}</div>}
-          {message && <div className="form-success" role="status">{message}</div>}
-          <button className="primary full" type="submit" disabled={busy}>{busy ? 'Requesting...' : 'Request reset link'}</button>
-        </form>
-        <p className="auth-security-note">Email delivery is not configured. In development, the API prints the one-time link to its console; production recovery is disabled.</p>
-        <p className="auth-switch"><NavLink to="/login">Back to sign in</NavLink></p>
-      </div>
-    </AuthFrame>
-  )
-}
 
-function ResetPassword() {
-  const [searchParams] = useSearchParams()
-  const [password, setPassword] = useState('')
-  const [confirmPassword, setConfirmPassword] = useState('')
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState('')
-  const [success, setSuccess] = useState('')
-  const token = searchParams.get('token') || ''
-  const submit = async (event: React.FormEvent<HTMLFormElement>) => {
+  const resendOtp = async () => {
+    setError('')
+    setMessage('')
+    setBusy(true)
+    try {
+      const result = await apiRequest<{ message: string; expiresInSeconds: number; resendAfterSeconds: number }>('auth/password-reset/resend', {
+        method: 'POST',
+        body: JSON.stringify({ email }),
+      })
+      setMessage(result.message)
+      setOtp('')
+      const requestedAt = Date.now()
+      setOtpExpiresAt(requestedAt + result.expiresInSeconds * 1000)
+      setResendAvailableAt(requestedAt + result.resendAfterSeconds * 1000)
+      setNow(requestedAt)
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : 'A new code could not be requested')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const verifyOtp = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault()
     setError('')
-    setSuccess('')
-    if (!token) {
-      setError('This reset link is missing its token. Request another link.')
-      return
+    setMessage('')
+    setBusy(true)
+    try {
+      const result = await apiRequest<{ resetToken: string }>('auth/password-reset/verify', {
+        method: 'POST',
+        body: JSON.stringify({ email, otp }),
+      })
+      setResetToken(result.resetToken)
+      setOtp('')
+      setStep('password')
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : 'Verification failed')
+    } finally {
+      setBusy(false)
     }
+  }
+
+  const resetPassword = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    setError('')
+    setMessage('')
     if (password !== confirmPassword) {
       setError('Passwords do not match.')
       return
     }
     setBusy(true)
     try {
-      await apiRequest('auth/password-reset/confirm', { method: 'POST', body: JSON.stringify({ token, password }) })
-      setSuccess('Password updated. You can now sign in.')
+      await apiRequest('auth/password-reset/confirm', {
+        method: 'POST',
+        body: JSON.stringify({ resetToken, password }),
+      })
+      setPassword('')
+      setConfirmPassword('')
+      setResetToken('')
+      setStep('success')
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : 'Password could not be updated')
     } finally {
       setBusy(false)
     }
   }
+
   return (
     <AuthFrame>
       <div className="login-card auth-card">
         <div className="login-mobile-logo"><Logo /></div>
-        <div className="eyebrow">SECURE ACCOUNT RECOVERY</div>
-        <h2>Set a new password</h2>
-        <p>Choose a password with at least 12 characters.</p>
-        <form onSubmit={submit}>
-          <label>New password<input type="password" autoComplete="new-password" value={password} onChange={event => setPassword(event.target.value)} minLength={12} required /></label>
-          <label>Confirm new password<input type="password" autoComplete="new-password" value={confirmPassword} onChange={event => setConfirmPassword(event.target.value)} minLength={12} required /></label>
-          {error && <div className="form-error" role="alert">{error}</div>}
-          {success && <div className="form-success" role="status">{success}</div>}
-          <button className="primary full" type="submit" disabled={busy || !token}>{busy ? 'Updating...' : 'Update password'}</button>
-        </form>
-        <p className="auth-switch"><NavLink to="/login">Back to sign in</NavLink></p>
+        <div className="eyebrow">ACCOUNT RECOVERY</div>
+        {step === 'email' && <>
+          <h2>Forgot password?</h2>
+          <p>Enter the email address associated with your AUSHADYN account.</p>
+          <form onSubmit={requestOtp}>
+            <label>Email address<input type="email" autoComplete="email" value={email} onChange={event => setEmail(event.target.value)} maxLength={254} required /></label>
+            {error && <div className="form-error" role="alert">{error}</div>}
+            <button className="primary full" type="submit" disabled={busy}>{busy ? 'Sending code...' : 'Send verification code'}</button>
+          </form>
+          <p className="auth-switch"><NavLink to="/login">Back to sign in</NavLink></p>
+        </>}
+        {step === 'otp' && <>
+          <h2>Check your email</h2>
+          <p>Enter the six-digit verification code for <strong>{email}</strong>.</p>
+          {message && <div className="form-success" role="status">{message}</div>}
+          <form onSubmit={verifyOtp}>
+            <label>Verification code<input className="otp-input" type="text" inputMode="numeric" autoComplete="one-time-code" pattern="[0-9]{6}" maxLength={6} value={otp} onChange={event => setOtp(event.target.value.replace(/\D/g, '').slice(0, 6))} aria-label="Six-digit verification code" required /></label>
+            <p className="auth-countdown" aria-live="polite">
+              {secondsLeft ? <>Code expires in <strong>{formatCountdown(secondsLeft)}</strong></> : <strong>This code has expired. Request a new one.</strong>}
+            </p>
+            {error && <div className="form-error" role="alert">{error}</div>}
+            <button className="primary full" type="submit" disabled={busy || otp.length !== 6 || secondsLeft === 0}>{busy ? 'Verifying...' : 'Verify code'}</button>
+          </form>
+          <button className="text-button auth-resend" type="button" onClick={resendOtp} disabled={busy || resendSecondsLeft > 0}>
+            {resendSecondsLeft > 0 ? `Resend code in ${formatCountdown(resendSecondsLeft)}` : 'Resend code'}
+          </button>
+          <p className="auth-switch"><NavLink to="/login">Back to sign in</NavLink></p>
+        </>}
+        {step === 'password' && <>
+          <h2>Set a new password</h2>
+          <p>Choose a password with at least 12 characters.</p>
+          <form onSubmit={resetPassword}>
+            <label>New password<span className="password-control"><input type={showPassword ? 'text' : 'password'} autoComplete="new-password" value={password} onChange={event => setPassword(event.target.value)} minLength={12} maxLength={256} required /><button type="button" onClick={() => setShowPassword(value => !value)} aria-label={showPassword ? 'Hide new password' : 'Show new password'}>{showPassword ? <EyeOff size={17} /> : <Eye size={17} />}</button></span></label>
+            <label>Confirm new password<span className="password-control"><input type={showConfirmPassword ? 'text' : 'password'} autoComplete="new-password" value={confirmPassword} onChange={event => setConfirmPassword(event.target.value)} minLength={12} maxLength={256} required /><button type="button" onClick={() => setShowConfirmPassword(value => !value)} aria-label={showConfirmPassword ? 'Hide confirmation password' : 'Show confirmation password'}>{showConfirmPassword ? <EyeOff size={17} /> : <Eye size={17} />}</button></span></label>
+            {error && <div className="form-error" role="alert">{error}</div>}
+            <button className="primary full" type="submit" disabled={busy || !resetToken}>{busy ? 'Updating password...' : 'Reset password'}</button>
+          </form>
+        </>}
+        {step === 'success' && <>
+          <div className="recovery-success-icon"><ShieldCheck size={24} /></div>
+          <h2>Password updated</h2>
+          <p>Your password has been changed. Sign in with your new password to continue.</p>
+          <NavLink className="primary full recovery-login-link" to="/login">Return to sign in</NavLink>
+        </>}
       </div>
     </AuthFrame>
   )
@@ -539,6 +697,10 @@ function Shell() {
   const notifications = useData<Notification>('notifications')
   const identity = useResource<CurrentUser>('auth/me')
   const initials = (identity.data?.fullName || identity.data?.email || 'MG').trim().split(/[\s._-]+/).filter(Boolean).slice(0, 2).map(part => part[0].toUpperCase()).join('')
+  const isDemo = isDemoEmail(identity.data?.email)
+  // A real user with no facilities yet sees the onboarding screen on /overview
+  const inventory = useData<InventoryRow>('inventory')
+  const hasData = inventory.data.length > 0 || isDemo
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme
@@ -553,6 +715,7 @@ function Shell() {
 
   const nav = [
     { to: '/overview', label: 'Dashboard', icon: LayoutDashboard },
+    { to: '/india-intelligence', label: 'India Intelligence', icon: MapPinned },
     { to: '/inventory', label: 'Inventory', icon: Boxes },
     { to: '/predictions', label: 'Predictions', icon: Activity },
     { to: '/redistribution', label: 'Redistribution', icon: RouteIcon },
@@ -594,6 +757,9 @@ function Shell() {
             <button className="icon-button" onClick={() => setTheme(theme === 'light' ? 'dark' : 'light')} aria-label="Toggle theme">
               {theme === 'light' ? <Moon size={18} /> : <Sun size={18} />}
             </button>
+            {isDemo && (
+              <span className="demo-banner-pill"><span />DEMO</span>
+            )}
             <button className="icon-button notification-button" onClick={() => setNotificationsOpen(v => !v)} aria-label="Notifications">
               <Bell size={18} /><span>{notifications.data.filter(n => !n.read).length}</span>
             </button>
@@ -635,7 +801,8 @@ function Shell() {
         )}
         <div className="content">
           <Routes>
-            <Route path="/overview" element={<Overview />} />
+            <Route path="/overview" element={!isDemo && identity.data && !hasData && !inventory.loading ? <OnboardingScreen user={identity.data} /> : <Overview />} />
+            <Route path="/india-intelligence" element={<IndiaIntelligence />} />
             <Route path="/facilities" element={<Facilities />} />
             <Route path="/inventory" element={<Inventory />} />
             <Route path="/users" element={storedRole() === 'admin' ? <UsersPage /> : <Navigate to="/overview" replace />} />
@@ -692,7 +859,8 @@ function Facilities() {
   const [editing, setEditing] = useState<Facility | null>(null)
   const [formOpen, setFormOpen] = useState(false)
   const [draft, setDraft] = useState<FacilityDraft>({
-    facilityName: '', facilityType: '', address: '', city: '', state: '',
+    facilityName: '', facilityType: '', address: '', city: '',
+    stateId: '', districtId: '', latitude: '', longitude: '',
     postalCode: '', phone: '', email: '', status: 'active',
   })
   const [saving, setSaving] = useState(false)
@@ -707,7 +875,10 @@ function Facilities() {
       facilityType: facility?.type || '',
       address: facility?.address || '',
       city: facility?.city || facility?.location || '',
-      state: facility?.state || '',
+      stateId: facility?.stateId || '',
+      districtId: facility?.districtId || '',
+      latitude: facility?.latitude === undefined ? '' : String(facility.latitude),
+      longitude: facility?.longitude === undefined ? '' : String(facility.longitude),
       postalCode: facility?.postalCode || '',
       phone: facility?.phone || '',
       email: facility?.email || '',
@@ -718,15 +889,29 @@ function Facilities() {
 
   const save = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault()
-    setSaving(true)
     setActionError('')
+    const hasLatitude = draft.latitude.trim() !== ''
+    const hasLongitude = draft.longitude.trim() !== ''
+    if (hasLatitude !== hasLongitude) {
+      setActionError('Enter both latitude and longitude to place this facility on the map.')
+      return
+    }
+    const latitude = hasLatitude ? Number(draft.latitude) : undefined
+    const longitude = hasLongitude ? Number(draft.longitude) : undefined
+    if (hasLatitude && (!Number.isFinite(latitude) || !Number.isFinite(longitude))) {
+      setActionError('Enter valid latitude and longitude values.')
+      return
+    }
+    setSaving(true)
     const body = {
       facilityName: draft.facilityName,
       facilityType: draft.facilityType,
       address: draft.address,
       city: draft.city,
-      state: draft.state,
+      stateId: draft.stateId,
+      districtId: draft.districtId || null,
       postalCode: draft.postalCode,
+      ...(hasLatitude ? { latitude, longitude } : {}),
       contactInformation: { phone: draft.phone, email: draft.email },
       status: draft.status,
     }
@@ -749,7 +934,7 @@ function Facilities() {
   if (error) return <DataError message={error} retry={reload} />
 
   return (
-    <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }}>
+    <div className="page-enter">
       <PageHeader
         title="Healthcare Facilities"
         description={canManage ? 'Maintain facility details and availability for the supply network.' : 'View the healthcare facility assigned to your account.'}
@@ -781,7 +966,7 @@ function Facilities() {
           </section>
         </div>
       )}
-    </motion.div>
+    </div>
   )
 }
 
@@ -793,23 +978,43 @@ function FacilityForm({ draft, setDraft, saving, onSubmit, error }: {
   error: string
 }) {
   const update = (key: keyof FacilityDraft, value: string) => setDraft(current => ({ ...current, [key]: value }))
+  const states = useData<{ id: string; code: string; name: string }>('intelligence/locations/states')
+  const districts = useOptionalData<{ id: string; code: string; name: string; stateId: string }>(
+    draft.stateId ? `intelligence/locations/districts?stateId=${encodeURIComponent(draft.stateId)}` : null,
+  )
   return (
     <form className="inventory-form" onSubmit={onSubmit}>
       <label>Facility name<input value={draft.facilityName} onChange={event => update('facilityName', event.target.value)} minLength={2} maxLength={160} required /></label>
       <div className="inventory-form-row">
         <label>Facility type<input value={draft.facilityType} onChange={event => update('facilityType', event.target.value)} maxLength={80} required /></label>
-        <label>City<input value={draft.city} onChange={event => update('city', event.target.value)} maxLength={100} required /></label>
+        <label>City / town<input value={draft.city} onChange={event => update('city', event.target.value)} maxLength={100} required /></label>
       </div>
       <label>Street address<input value={draft.address} onChange={event => update('address', event.target.value)} maxLength={240} /></label>
       <div className="inventory-form-row">
-        <label>State<input value={draft.state} onChange={event => update('state', event.target.value)} maxLength={100} /></label>
-        <label>PIN / postal code<input value={draft.postalCode} onChange={event => update('postalCode', event.target.value)} maxLength={20} /></label>
+        <label>State / Union Territory<select value={draft.stateId} onChange={event => setDraft(current => ({ ...current, stateId: event.target.value, districtId: '' }))} required>
+          <option value="">{states.loading ? 'Loading states...' : 'Select state / UT'}</option>
+          {states.data.map(state => <option key={state.id} value={state.id}>{state.name}</option>)}
+        </select></label>
+        <label>District (optional)<select value={draft.districtId} onChange={event => update('districtId', event.target.value)} disabled={!draft.stateId || districts.loading || !districts.data.length}>
+          <option value="">{districts.loading ? 'Loading districts...' : draft.stateId && !districts.data.length ? 'No districts loaded' : 'Select district'}</option>
+          {districts.data.map(district => <option key={district.id} value={district.id}>{district.name}</option>)}
+        </select></label>
       </div>
+      <div className="inventory-form-row">
+        <label>PIN / postal code<input value={draft.postalCode} onChange={event => update('postalCode', event.target.value)} maxLength={20} /></label>
+        <span className="form-hint">Country: India</span>
+      </div>
+      <div className="inventory-form-row">
+        <label>Latitude<input type="number" min="-90" max="90" step="any" value={draft.latitude} onChange={event => update('latitude', event.target.value)} /></label>
+        <label>Longitude<input type="number" min="-180" max="180" step="any" value={draft.longitude} onChange={event => update('longitude', event.target.value)} /></label>
+      </div>
+      <small>Coordinates are optional, but both are required for a map marker. Verify them against the facility location.</small>
       <div className="inventory-form-row">
         <label>Contact phone<input value={draft.phone} onChange={event => update('phone', event.target.value)} maxLength={40} /></label>
         <label>Contact email<input type="email" value={draft.email} onChange={event => update('email', event.target.value)} maxLength={254} /></label>
       </div>
       <label>Status<select value={draft.status} onChange={event => update('status', event.target.value as FacilityDraft['status'])}><option value="active">Active</option><option value="inactive">Inactive</option><option value="maintenance">Maintenance</option></select></label>
+      {(states.error || districts.error) && <div className="form-error" role="alert">{states.error || districts.error}</div>}
       {error && <div className="form-error" role="alert">{error}</div>}
       <button className="primary full" type="submit" disabled={saving}>{saving ? 'Saving facility...' : 'Save facility'}</button>
     </form>
@@ -908,7 +1113,7 @@ function UsersPage() {
   if (facilities.error) return <DataError message={facilities.error} retry={facilities.reload} />
   const activeFacilities = facilities.data.filter(facility => facility.status === 'active')
   return (
-    <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }}>
+    <div className="page-enter">
       <PageHeader
         title="User Management"
         description="Create accounts, assign facility access and manage authorised roles."
@@ -962,7 +1167,7 @@ function UsersPage() {
           </section>
         </div>
       )}
-    </motion.div>
+    </div>
   )
 }
 
@@ -1032,7 +1237,7 @@ function ProfilePage() {
   if (profile.loading) return <Loading text="Loading your account..." />
   if (profile.error || !profile.data) return <DataError message={profile.error || 'Profile is unavailable'} retry={profile.reload} />
   return (
-    <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }}>
+    <div className="page-enter">
       <PageHeader title="My Profile" description="Review your account and assigned access. Sensitive changes require verification." />
       <section className="card profile-summary">
         <span className="avatar"><CircleUserRound size={22} /></span>
@@ -1066,7 +1271,7 @@ function ProfilePage() {
           <p className="profile-meta">Changing your password revokes all active sessions, including this one.</p>
         </section>
       </div>
-    </motion.div>
+    </div>
   )
 }
 
@@ -1108,7 +1313,7 @@ function Overview() {
   const loadError = inventory.error || predictions.error || expiry.error || proposals.error || facilities.error || trends.error
   if (loadError) return <DataError message={loadError} retry={() => { inventory.reload(); predictions.reload(); expiry.reload(); proposals.reload(); facilities.reload(); trends.reload() }} />
   return (
-    <motion.div initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }}>
+    <div className="page-enter page-enter-raised">
       <section className="dashboard-hero">
         <img src="/assets/healthcare-pharmacy-team.jpg" alt="Healthcare professionals coordinating care" onError={imageFallback} />
         <div className="dashboard-hero-shade" />
@@ -1137,41 +1342,25 @@ function Overview() {
         <section className="card chart-card">
           <CardHead title="Medicine demand prediction" subtitle="Daily network demand · units" action={<span className="chart-period">Last 7 days</span>} />
           <div className="chart-legend"><span className="legend-actual" /> Consumption <span className="legend-forecast" /> Forecast</div>
-          <ResponsiveContainer width="100%" height={225}>
-            <AreaChart data={chartData} margin={{ top: 12, right: 12, left: -18, bottom: 0 }}>
-              <defs><linearGradient id="consumption" x1="0" y1="0" x2="0" y2="1"><stop offset="5%" stopColor="#4568c8" stopOpacity={0.2}/><stop offset="95%" stopColor="#4568c8" stopOpacity={0}/></linearGradient></defs>
-              <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="var(--border)" />
-              <XAxis dataKey="day" axisLine={false} tickLine={false} tick={{ fill: 'var(--muted)', fontSize: 11 }} />
-              <YAxis axisLine={false} tickLine={false} tick={{ fill: 'var(--muted)', fontSize: 11 }} />
-              <Tooltip contentStyle={{ borderRadius: 10, border: '1px solid var(--border)', background: 'var(--card)' }} />
-              <Area type="monotone" dataKey="actual" name="Consumption" stroke="#4568c8" strokeWidth={2.5} fill="url(#consumption)" />
-              <Area type="monotone" dataKey="forecast" name="Forecast" stroke="#2aa989" strokeWidth={2} strokeDasharray="5 5" fill="none" />
-            </AreaChart>
-          </ResponsiveContainer>
+          <Suspense fallback={<div className="chart-loading" style={{ height: 225 }}>Loading chart...</div>}>
+            <DashboardDemandChart data={chartData} />
+          </Suspense>
         </section>
         <section className="card health-card">
           <CardHead title="Inventory availability" subtitle="Status across facility stock records" />
           <div className="donut-wrap">
-            <ResponsiveContainer width="100%" height={190}>
-              <PieChart><Pie data={inventoryHealth} dataKey="value" innerRadius={58} outerRadius={79} paddingAngle={3} stroke="none">
-                {inventoryHealth.map((entry, i) => <Cell key={i} fill={entry.color} />)}
-              </Pie><Tooltip /></PieChart>
-            </ResponsiveContainer>
+            <Suspense fallback={<div className="chart-loading" style={{ height: 190 }}>Loading chart...</div>}>
+              <InventoryHealthChart data={inventoryHealth} />
+            </Suspense>
             <div className="donut-center"><strong>{inventory.data.length}</strong><small>stock records</small></div>
           </div>
           <div className="legend">{inventoryHealth.map(v => <div key={v.name}><span style={{ background: v.color }} /><small>{v.name}</small><strong>{v.value}</strong></div>)}</div>
         </section>
         <section className="card facility-chart-card">
           <CardHead title="Facility inventory comparison" subtitle="Available units by facility" />
-          <ResponsiveContainer width="100%" height={210}>
-            <BarChart data={facilityData} margin={{ top: 6, right: 8, left: -18, bottom: 0 }}>
-              <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="var(--border)" />
-              <XAxis dataKey="facility" axisLine={false} tickLine={false} tick={{ fill: 'var(--muted)', fontSize: 10 }} />
-              <YAxis axisLine={false} tickLine={false} tick={{ fill: 'var(--muted)', fontSize: 10 }} />
-              <Tooltip contentStyle={{ borderRadius: 10, border: '1px solid var(--border)', background: 'var(--card)' }} />
-              <Bar dataKey="available" name="Available units" fill="#5473ce" radius={[5, 5, 0, 0]} />
-            </BarChart>
-          </ResponsiveContainer>
+          <Suspense fallback={<div className="chart-loading" style={{ height: 210 }}>Loading chart...</div>}>
+            <FacilityInventoryChart data={facilityData} />
+          </Suspense>
         </section>
         <section className="card alerts-card">
           <CardHead title="Supply alerts" subtitle="Prioritised for your review" action={<NavLink className="text-button" to="/predictions">View all</NavLink>} />
@@ -1215,7 +1404,7 @@ function Overview() {
           </section>
         </div>
       )}
-    </motion.div>
+    </div>
   )
 }
 
@@ -1485,7 +1674,7 @@ function Inventory() {
   if (loading) return <Loading />
   if (error) return <DataError message={error} retry={reload} />
   return (
-    <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }}>
+    <div className="page-enter">
       <PageHeader title="Medicine Inventory" description="Manage stock batches, review changes and maintain the medicine catalogue." action={canManage && <button className="primary" onClick={() => { setEditing(null); setAddOpen(true) }}><Boxes size={16} /> Add inventory</button>} />
       {actionError && <div className="form-error action-error" role="alert">{actionError}</div>}
       <PhotoFeature image="/assets/pharmacy-medicine-shelves.jpg" alt="Rows of medicine packages on pharmacy shelves" label="FACILITY INVENTORY" title="Know what is on hand—and where." description="Review medicine availability across facilities before deciding what needs attention." to="/expiry" action="Review expiry signals" />
@@ -1503,7 +1692,7 @@ function Inventory() {
       <MedicineCatalog canManage={storedRole() === 'admin'} />
       {addOpen && <InventoryBatchModal editing={editing} onClose={() => { setAddOpen(false); setEditing(null) }} onSaved={() => { setAddOpen(false); setEditing(null); reload() }} />}
       {auditId && <InventoryAuditModal inventoryId={auditId} onClose={() => setAuditId(null)} />}
-    </motion.div>
+    </div>
   )
 }
 
@@ -1528,23 +1717,15 @@ function Predictions() {
   if (error) return <DataError message={error} retry={reload} />
   if (trends.error) return <DataError message={trends.error} retry={trends.reload} />
   return (
-    <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }}>
+    <div className="page-enter">
       <PageHeader title="Stockout Predictions" description="Transparent, deterministic forecasts based on consumption, safety stock and lead time." action={<button className="primary" onClick={generate} disabled={generating}><Activity size={15} /> {generating ? 'Calculating...' : 'Generate forecasts'}</button>} />
       {actionError && <div className="form-error action-error" role="alert">{actionError}</div>}
       <PhotoFeature image="/assets/medical-supply-warehouse.jpg" alt="Shelves of medical supplies in a distribution warehouse" label="PREDICTIVE STOCKOUT INTELLIGENCE" title="Plan with demand and lead time in view." description="Forecasts are calculated from simulated stock, consumption and replenishment assumptions." to="/procurement" action="View procurement plan" />
       <section className="card subpage-chart">
         <CardHead title="Consumption and demand outlook" subtitle="Recorded daily consumption compared with current network demand estimate" />
-        <ResponsiveContainer width="100%" height={245}>
-          <AreaChart data={trends.data} margin={{ top: 10, right: 16, left: 0, bottom: 0 }}>
-            <defs><linearGradient id="prediction-consumption" x1="0" y1="0" x2="0" y2="1"><stop offset="5%" stopColor="#2563eb" stopOpacity={.2} /><stop offset="95%" stopColor="#2563eb" stopOpacity={0} /></linearGradient></defs>
-            <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="var(--border)" />
-            <XAxis dataKey="date" tickFormatter={value => new Date(`${value}T00:00:00`).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })} axisLine={false} tickLine={false} tick={{ fill: 'var(--muted)', fontSize: 12 }} />
-            <YAxis axisLine={false} tickLine={false} tick={{ fill: 'var(--muted)', fontSize: 12 }} />
-            <Tooltip />
-            <Area type="monotone" dataKey="actual" name="Consumption" stroke="#2563eb" strokeWidth={2} fill="url(#prediction-consumption)" />
-            <Area type="monotone" dataKey="forecast" name="Demand estimate" stroke="#0d9488" strokeWidth={2} strokeDasharray="5 5" fill="none" />
-          </AreaChart>
-        </ResponsiveContainer>
+        <Suspense fallback={<div className="chart-loading" style={{ height: 245 }}>Loading chart...</div>}>
+          <PredictionTrendChart data={trends.data} />
+        </Suspense>
       </section>
       <div className="prediction-grid">{data.slice(0, 30).map(p => (
         <section className="card prediction-card" key={p.id}>
@@ -1555,7 +1736,7 @@ function Predictions() {
           {p.explanation && <p className="prediction-explanation">{p.explanation}</p>}
         </section>
       ))}{!data.length && <EmptyState message="No stock predictions are available for this account." />}</div>
-    </motion.div>
+    </div>
   )
 }
 
@@ -1564,13 +1745,13 @@ function Expiry() {
   if (loading) return <Loading />
   if (error) return <DataError message={error} retry={reload} />
   return (
-    <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }}>
+    <div className="page-enter">
       <PageHeader title="Expiry Intelligence" description="Identify expiry exposure before inventory becomes unusable." />
       <PhotoFeature image="/assets/pharmacy-medicine-shelves.jpg" alt="Medicine packages organized across pharmacy shelves" label="MEDICINE EXPIRY INTELLIGENCE" title="Give usable stock a better chance to be used." description="See approaching batch dates early and coordinate review within local requirements." to="/inventory" action="Review inventory" />
       <div className="expiry-summary"><div><span className="summary-dot red" /><strong>{data.filter(e => e.days_remaining >= 0 && e.days_remaining <= 7).length}</strong><small>Within 7 days</small></div><div><span className="summary-dot amber" /><strong>{data.filter(e => e.days_remaining >= 0 && e.days_remaining <= 30).length}</strong><small>Within 30 days</small></div><div><span className="summary-dot blue" /><strong>{data.filter(e => e.days_remaining >= 0 && e.days_remaining <= 60).length}</strong><small>Within 60 days</small></div></div>
       <section className="card expiry-timeline"><CardHead title="First-expiring batches" subtitle="Earliest upcoming dates, sorted FEFO-style for review" /><div className="expiry-timeline-list">{data.filter(row => row.days_remaining >= 0).slice(0, 5).map(row => <div className="expiry-timeline-row" key={row.id}><div><strong>{row.medicine}</strong><small>{row.facility} · {row.batch}</small></div><div className="expiry-timeline-track"><span style={{ width: `${Math.min(100, Math.max(8, 100 - row.days_remaining / 90 * 100))}%` }} /></div><StatusBadge status={row.risk} /><small>{row.days_remaining} days</small></div>)}{!data.some(row => row.days_remaining >= 0) && <EmptyState message="No unexpired medicine batches are available to timeline." />}</div></section>
       <section className="card table-card"><div className="table-wrap"><table><thead><tr><th>Medicine batch</th><th>Facility</th><th>Quantity</th><th>Expiry date</th><th>Time remaining</th><th>Risk</th></tr></thead><tbody>{data.slice(0, 100).map(e => <tr key={e.id}><td><strong>{e.medicine}</strong><small className="cell-sub">{e.batch}</small></td><td>{e.facility}</td><td>{e.quantity} units</td><td>{e.expiry_date}</td><td>{e.days_remaining >= 0 ? `${e.days_remaining} days` : 'Expired'}</td><td><StatusBadge status={e.risk} /></td></tr>)}</tbody></table>{!data.length && <EmptyState message="There are no medicine batches to display." />}</div></section>
-    </motion.div>
+    </div>
   )
 }
 
@@ -1607,7 +1788,7 @@ function Redistribution() {
   if (loading) return <Loading />
   if (error) return <DataError message={error} retry={reload} />
   return (
-    <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }}>
+    <div className="page-enter">
       <PageHeader title="Redistribution Network" description="Human-authorised supply rescue opportunities between facilities." action={<button className="primary" onClick={generate} disabled={generating}><RouteIcon size={15} /> {generating ? 'Evaluating...' : 'Generate proposals'}</button>} />
       {actionError && <div className="form-error action-error" role="alert">{actionError}</div>}
       <PhotoFeature image="/assets/healthcare-pharmacy-team.jpg" alt="Healthcare team discussing a hospital visit" label="SMART REDISTRIBUTION" title="Recommendations stay reviewable." description="Potential movements are advisory; teams retain control over local approval and execution." to="/overview" action="View network overview" />
@@ -1623,7 +1804,7 @@ function Redistribution() {
           {p.status === 'Proposed' && <div className="proposal-actions">{canApprove ? <><button className="secondary" onClick={() => act(p.id, 'reject')} disabled={processing === p.id}>Reject</button><button className="primary" onClick={() => act(p.id, 'approve')} disabled={processing === p.id}>{processing === p.id ? 'Processing...' : 'Approve transfer'}</button></> : <span className="approval-note">Administrator approval required</span>}</div>}
         </section>
       ))}{!data.length && <EmptyState message="No transfer proposals are currently available. Generate proposals from live inventory and consumption data." />}</div>
-    </motion.div>
+    </div>
   )
 }
 
@@ -1634,13 +1815,13 @@ function TransferHistory() {
   if (error) return <DataError message={error} retry={reload} />
   if (identity.error || !identity.data) return <DataError message={identity.error || 'Your account could not be loaded'} retry={identity.reload} />
   return (
-    <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }}>
+    <div className="page-enter">
       <PageHeader title="Transfer History" description="Review proposal decisions, dispatch details, receipts, discrepancies and inventory reconciliation." action={<button className="secondary" onClick={reload}>Refresh</button>} />
       <PhotoFeature image="/assets/medical-supply-warehouse.jpg" alt="Medical supplies arranged in warehouse storage" label="CONTROLLED TRANSFER LIFECYCLE" title="Destination stock changes only on confirmed receipt." description="Every transition is role-restricted, timestamped and recorded with its responsible user." to="/redistribution" action="Review proposals" />
       <div className="transfer-list">{data.map(transfer => (
         <TransferLifecycleCard key={transfer.transferId} transfer={transfer} user={identity.data!} onChanged={reload} />
       ))}{!data.length && <section className="card"><EmptyState message="No transfer history is available for this account." /></section>}</div>
-    </motion.div>
+    </div>
   )
 }
 
@@ -1757,13 +1938,18 @@ function Procurement() {
   if (loading) return <Loading />
   if (error) return <DataError message={error} retry={reload} />
   return (
-    <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }}>
+    <div className="page-enter">
       <PageHeader title="Procurement Planning" description="Suggested replenishment quantities based on demand and safety-stock protections." action={<button className="primary" onClick={generate} disabled={generating}><Truck size={15} /> {generating ? 'Calculating...' : 'Generate plan'}</button>} />
       {actionError && <div className="form-error action-error" role="alert">{actionError}</div>}
       <PhotoFeature image="/assets/medical-supply-warehouse.jpg" alt="Medical supplies organized in warehouse storage" label="INTELLIGENT PROCUREMENT" title="Connect replenishment to the signals." description="Review simulated requirements alongside consumption, safety stock and estimated lead time." to="/predictions" action="Review stockout risks" />
-      <section className="card subpage-chart"><CardHead title="Purchase quantity and lead-time demand" subtitle="Generated proposals compared with expected lead-time demand" /><ResponsiveContainer width="100%" height={235}><BarChart data={data.slice(0, 10).map(row => ({ medicine: row.medicine, facility: row.facility, purchase: row.quantity, demand: row.expectedDemand }))} margin={{ top: 8, right: 15, left: 0, bottom: 28 }}><CartesianGrid strokeDasharray="3 3" vertical={false} stroke="var(--border)" /><XAxis dataKey="medicine" interval={0} angle={-18} textAnchor="end" height={55} axisLine={false} tickLine={false} tick={{ fill: 'var(--muted)', fontSize: 11 }} /><YAxis axisLine={false} tickLine={false} tick={{ fill: 'var(--muted)', fontSize: 12 }} /><Tooltip /><Bar dataKey="demand" name="Expected demand" fill="#22d3ee" radius={[4, 4, 0, 0]} /><Bar dataKey="purchase" name="Suggested purchase" fill="#2563eb" radius={[4, 4, 0, 0]} /></BarChart></ResponsiveContainer>{!data.length && <EmptyState message="Generate a plan to view database-backed procurement quantities." />}</section>
+      <section className="card subpage-chart"><CardHead title="Purchase quantity and lead-time demand" subtitle="Generated proposals compared with expected lead-time demand" />
+        <Suspense fallback={<div className="chart-loading" style={{ height: 235 }}>Loading chart...</div>}>
+          <ProcurementChart data={data.slice(0, 10).map(row => ({ medicine: row.medicine, purchase: row.quantity, demand: row.expectedDemand }))} />
+        </Suspense>
+        {!data.length && <EmptyState message="Generate a plan to view database-backed procurement quantities." />}
+      </section>
       <section className="card table-card"><div className="table-wrap"><table><thead><tr><th>Medicine</th><th>Facility</th><th>Suggested quantity</th><th>Requirement date</th><th>Priority</th><th>Calculation</th><th>Action</th></tr></thead><tbody>{data.map(row => <tr key={row.id}><td><strong>{row.medicine}</strong></td><td>{row.facility}</td><td><strong>{row.quantity} units</strong></td><td>{row.required_date}</td><td><StatusBadge status={row.priority} /></td><td className="calculation">{row.explanation}</td><td>{row.status === 'Proposed' ? canApprove ? <div className="proposal-actions"><button className="secondary compact-action" onClick={() => decide(row.id, 'reject')} disabled={processing === row.id}>Reject</button><button className="primary compact-action" onClick={() => decide(row.id, 'approve')} disabled={processing === row.id}>{processing === row.id ? 'Saving...' : 'Approve'}</button></div> : <span className="approval-note">Admin review</span> : <StatusBadge status={row.status} />}</td></tr>)}</tbody></table>{!data.length && <EmptyState message="No purchase proposal is currently needed. Generate a plan after reviewing inventory and redistribution opportunities." />}</div></section>
-    </motion.div>
+    </div>
   )
 }
 
@@ -1802,11 +1988,11 @@ function Insights() {
   if (predictions.error) return <DataError message={predictions.error} retry={predictions.reload} />
   if (expiry.error) return <DataError message={expiry.error} retry={expiry.reload} />
   return (
-    <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }}>
+    <div className="page-enter">
       <PageHeader title="AUSHADYN Intelligence Centre" description="Explainable, deterministic insights sourced directly from application data." />
       <PhotoFeature image="/assets/healthcare-pharmacy-team.jpg" alt="Healthcare professionals discussing a hospital visit" label="AI DECISION INTELLIGENCE" title="Useful analysis, grounded in visible inputs." description="The demo uses deterministic rules and simulated data—not autonomous clinical or supply decisions." to="/predictions" action="See forecast details" />
       <div className="insight-list">{insights.map((i, idx) => <section className="card insight-card" key={`${i.type}-${idx}`}><div className={`insight-marker ${i.tone}`}><TrendingUp /></div><div className="insight-body"><div className="eyebrow">{i.type}</div><h2>{i.title}</h2><div className="insight-questions"><p><strong>WHY was it detected?</strong>{i.why}</p><p><strong>WHICH data supports it?</strong>{i.data}</p><p><strong>WHAT could happen next?</strong>{i.next}</p><p><strong>WHAT action is recommended?</strong>{i.action}</p><p><strong>WHAT needs human approval?</strong>{i.approval}</p></div></div></section>)}{!insights.length && <EmptyState message="No current stockout or expiry signals were returned for this account." />}</div>
-    </motion.div>
+    </div>
   )
 }
 
@@ -1875,7 +2061,7 @@ function Reports() {
     </div>
   )
   return (
-    <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }}>
+    <div className="page-enter">
       <PageHeader title="Reports & Analytics" description="Filter persisted operational records by date range, facility, medicine and report type." action={header} />
       <PhotoFeature image="/assets/medical-supply-warehouse.jpg" alt="Medical supplies arranged in warehouse storage" label="OPERATIONAL REPORTING" title="Review a defined operational period." description="Each report filter is applied by the API to the selected record date, not just to the displayed chart." to="/overview" action="Return to dashboard" />
       <section className="card report-filter-card">
@@ -1902,7 +2088,158 @@ function Reports() {
           {report.data.rows.map((row, rowIndex) => <tr key={`${rowIndex}-${String(row.transferId || row.batch || row.date || '')}`}>{columns.map(column => <td key={column}>{formatCell(row[column])}</td>)}</tr>)}
         </tbody></table>{!report.data.rows.length && <EmptyState message="No records match the selected report type and filters." />}</div></section>
       </>}
-    </motion.div>
+    </div>
+  )
+}
+
+function IntelligenceSelector({ label, value, options, disabled, allLabel, disabledLabel, onChange }: { label: string; value: string; options: Array<{ id: string; name: string }>; disabled?: boolean; allLabel?: string; disabledLabel?: string; onChange: (value: string) => void }) {
+  return (
+    <label className="intelligence-selector">{label}
+      <select value={value} disabled={disabled} onChange={event => onChange(event.target.value)}>
+        <option value="">{disabled ? disabledLabel || `Select ${label.toLowerCase()} first` : allLabel || `All ${label.toLowerCase()}s`}</option>
+        {options.map(option => <option key={option.id} value={option.id}>{option.name}</option>)}
+      </select>
+    </label>
+  )
+}
+
+function IntelligenceMetrics({ summary }: { summary: IntelligenceSummary | null }) {
+  const regional = summary?.regional
+  const cards = [
+    ['Registered facilities', summary?.pagination.total ?? 0, 'Actual permitted records'],
+    ['Critical stockout risks', regional?.critical ?? 0, 'Saved prediction records'],
+    ['High-risk medicines', regional?.high ?? 0, 'Requires review'],
+    ['Available inventory', regional?.totalInventory ?? 0, 'Units across the selection'],
+    ['Available surplus', regional?.surplusQuantity ?? 0, 'Suggested transferable units'],
+    ['Redistribution opportunities', regional?.redistributionOpportunities ?? 0, 'Proposed or approved'],
+  ]
+  return <div className="intelligence-kpis">{cards.map(([label, value, detail]) => <div className="intelligence-kpi card" key={String(label)}><small>{label}</small><strong>{Number(value).toLocaleString()}</strong><span>{detail}</span></div>)}</div>
+}
+
+function IntelligenceFacilityDetail({ detail, loading, error }: { detail: IntelligenceDetail | null; loading: boolean; error: string }) {
+  if (loading) return <Loading text="Loading facility intelligence..." />
+  if (error) return <DataError message={error} />
+  if (!detail) return <EmptyState message="Select a facility marker or facility row to inspect its inventory intelligence." />
+  return (
+    <section className="card intelligence-detail">
+      <div className="card-head"><div><h2>{detail.facility.name}</h2><p>{detail.facility.type} · {detail.facility.address || detail.facility.city || 'Address not recorded'}</p></div><span className={`status-badge ${detail.facility.recordStatus}`}>{detail.facility.recordStatus}</span></div>
+      <div className="intelligence-detail-grid">
+        <div><small>Facility ID</small><strong>{detail.facility.facilityId}</strong></div>
+        <div><small>Medicines monitored</small><strong>{detail.medicines.length}</strong></div>
+        <div><small>Critical risks</small><strong>{detail.medicines.filter(row => row.risk === 'critical').length}</strong></div>
+        <div><small>Expiring batches</small><strong>{detail.medicines.reduce((count, row) => count + row.batches.filter(batch => batch.expiryDate && new Date(batch.expiryDate) <= new Date(Date.now() + 60 * 86400000)).length, 0)}</strong></div>
+      </div>
+      <div className="table-wrap"><table><thead><tr><th>Medicine</th><th>Available</th><th>Stockout estimate</th><th>Risk</th><th>Expiry batches</th></tr></thead><tbody>
+        {detail.medicines.map(row => <tr key={row.medicineId}><td><strong>{row.medicine}</strong><small className="cell-sub">{row.genericName}</small></td><td>{row.currentStock.toLocaleString()} {row.unit}</td><td>{row.daysUntilStockout === null ? 'Not estimated' : `${row.daysUntilStockout.toFixed(1)} days`}</td><td><span className={`status-badge ${row.risk}`}>{row.risk}</span></td><td>{row.batches.length}</td></tr>)}
+      </tbody></table>{!detail.medicines.length && <EmptyState message="No medicine inventory records exist for this facility." />}</div>
+      {(detail.procurement.length > 0 || detail.redistribution.length > 0) && <div className="intelligence-detail-notes">
+        {detail.procurement.length > 0 && <div><strong>Pending procurement</strong><span>{detail.procurement.length} requirement(s), {detail.procurement.reduce((sum, row) => sum + row.quantity, 0).toLocaleString()} units</span></div>}
+        {detail.redistribution.length > 0 && <div><strong>Redistribution opportunities</strong><span>{detail.redistribution.length} proposal(s) awaiting operational review</span></div>}
+      </div>}
+    </section>
+  )
+}
+
+function IntelligenceComparison({ comparison, leftLabel, rightLabel }: { comparison: IntelligenceComparison | null; leftLabel: string; rightLabel: string }) {
+  if (!comparison) return null
+  const rows: Array<[string, keyof IntelligenceComparison['left']['regional'] | 'facilities']> = [
+    ['Facilities', 'facilities'],
+    ['Inventory units', 'totalInventory'],
+    ['Critical risks', 'critical'],
+    ['High-risk medicines', 'high'],
+    ['Available surplus', 'surplusQuantity'],
+    ['Procurement units', 'procurementQuantity'],
+    ['Redistribution opportunities', 'redistributionOpportunities'],
+  ]
+  return <section className="card intelligence-comparison"><div className="card-head"><div><h2>Regional comparison</h2><p>Comparison uses records permitted for this account.</p></div></div><div className="comparison-grid"><strong>Metric</strong><strong>{leftLabel}</strong><strong>{rightLabel}</strong>{rows.map(([label, key]) => <Fragment key={label}><span>{label}</span><strong>{Number(key === 'facilities' ? comparison.left.facilities : comparison.left.regional[key]).toLocaleString()}</strong><strong>{Number(key === 'facilities' ? comparison.right.facilities : comparison.right.regional[key]).toLocaleString()}</strong></Fragment>)}</div></section>
+}
+
+function IndiaIntelligence() {
+  const [stateId, setStateId] = useState('')
+  const [districtId, setDistrictId] = useState('')
+  const [city, setCity] = useState('')
+  const [selectedFacilityId, setSelectedFacilityId] = useState<string | null>(null)
+  const [leftStateId, setLeftStateId] = useState('')
+  const [leftDistrictId, setLeftDistrictId] = useState('')
+  const [rightStateId, setRightStateId] = useState('')
+  const [rightDistrictId, setRightDistrictId] = useState('')
+  const states = useData<{ id: string; code: string; name: string }>('intelligence/locations/states')
+  const districts = useOptionalData<{ id: string; code: string; name: string; stateId: string }>(stateId ? `intelligence/locations/districts?stateId=${encodeURIComponent(stateId)}` : null)
+  const cities = useOptionalData<{ id: string; name: string }>(stateId || districtId ? `intelligence/locations/cities?${new URLSearchParams({ ...(stateId ? { stateId } : {}), ...(districtId ? { districtId } : {}) }).toString()}` : null)
+  const summaryPath = `intelligence/summary?${new URLSearchParams({ page: '1', limit: '100', ...(stateId ? { stateId } : {}), ...(districtId ? { districtId } : {}), ...(city ? { city } : {}) }).toString()}`
+  const summary = useResource<IntelligenceSummary>(summaryPath)
+  const detail = useOptionalResource<IntelligenceDetail>(selectedFacilityId ? `intelligence/facilities/${selectedFacilityId}` : null)
+  const leftDistricts = useOptionalData<{ id: string; code: string; name: string; stateId: string }>(leftStateId ? `intelligence/locations/districts?stateId=${encodeURIComponent(leftStateId)}` : null)
+  const rightDistricts = useOptionalData<{ id: string; code: string; name: string; stateId: string }>(rightStateId ? `intelligence/locations/districts?stateId=${encodeURIComponent(rightStateId)}` : null)
+  const comparisonPath = leftStateId || leftDistrictId || rightStateId || rightDistrictId
+    ? `intelligence/compare?${new URLSearchParams({ ...(leftStateId ? { leftStateId } : {}), ...(leftDistrictId ? { leftDistrictId } : {}), ...(rightStateId ? { rightStateId } : {}), ...(rightDistrictId ? { rightDistrictId } : {}) }).toString()}`
+    : null
+  const comparison = useOptionalResource<IntelligenceComparison>(comparisonPath)
+  const reset = () => { setStateId(''); setDistrictId(''); setCity(''); setSelectedFacilityId(null) }
+  const selectState = (value: string) => { setStateId(value); setDistrictId(''); setCity(''); setSelectedFacilityId(null) }
+  const selectDistrict = (value: string) => { setDistrictId(value); setCity(''); setSelectedFacilityId(null) }
+  const facilities = summary.data?.facilities || []
+
+  const noGeography = !states.loading && states.data.length === 0
+
+  return (
+    <div className="page-enter">
+      <PageHeader
+        title="India Intelligence"
+        description="Explore actual healthcare supply records by country, state, district and city."
+        action={
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <button className="secondary" onClick={reset}>Reset filters</button>
+          </div>
+        }
+      />
+
+      {noGeography && (
+        <div className="intel-empty-banner">
+          <AlertTriangle size={18} />
+          <div>
+            <strong>India geography data not yet loaded</strong>
+            <p>
+              State filters use the supported India state catalog. Run
+              <code> npm run migrate:geography --prefix server </code> from the project root to
+              load it and link legacy demo facilities. District filters show only districts assigned
+              to facility records; city options come from recorded facility locations.
+            </p>
+          </div>
+        </div>
+      )}
+
+      <section className="card intelligence-controls">
+        <div className="intelligence-country"><MapPinned size={18} /><div><small>COUNTRY</small><strong>India</strong><span>Primary supported network</span></div></div>
+        <IntelligenceSelector label="State / Union Territory" value={stateId} options={states.data} allLabel="All states / union territories" onChange={selectState} />
+        <IntelligenceSelector label="District" value={districtId} options={districts.data} disabled={!stateId || districts.loading || !districts.data.length} allLabel="All districts" disabledLabel={!stateId ? 'Select state first' : districts.loading ? 'Loading districts...' : 'No districts loaded'} onChange={selectDistrict} />
+        <IntelligenceSelector label="City" value={city} options={cities.data} disabled={!stateId || cities.loading || !cities.data.length} allLabel="All cities" disabledLabel={!stateId ? 'Select state first' : cities.loading ? 'Loading cities...' : 'No facility city data'} onChange={setCity} />
+      </section>
+      {states.error && <DataError message={states.error} retry={states.reload} />}
+      {summary.loading && <Loading text="Loading regional intelligence..." />}
+      {summary.error && <DataError message={summary.error} retry={summary.reload} />}
+      {!summary.loading && !summary.error && <><IntelligenceMetrics summary={summary.data} />
+        <section className="intelligence-workspace">
+          <div className="card intelligence-map-card"><div className="card-head"><div><h2>Healthcare supply network</h2><p>{summary.data?.pagination.total || 0} permitted facilities in this view · markers require coordinates</p></div><span className="live-pill"><span /> Database view</span></div>
+            <Suspense fallback={<div className="india-map india-map-loading">Loading interactive map...</div>}>
+              <IntelligenceMap facilities={facilities} selectedFacilityId={selectedFacilityId} onSelect={setSelectedFacilityId} />
+            </Suspense>
+          </div>
+          <section className="card intelligence-facility-list"><div className="card-head"><div><h2>Facilities</h2><p>Select a hospital or facility for medicine intelligence.</p></div></div><div className="facility-intelligence-list">
+            {facilities.map(facility => <button className={`facility-intelligence-row${selectedFacilityId === facility.id ? ' selected' : ''}`} key={facility.id} onClick={() => setSelectedFacilityId(facility.id)}><span className={`facility-risk-dot ${facility.metrics.critical ? 'critical' : facility.metrics.high ? 'high' : 'healthy'}`} /><span><strong>{facility.name}</strong><small>{facility.facilityId} · {facility.type} · {facility.city || 'City not recorded'}</small></span><em>{facility.metrics.totalInventory.toLocaleString()} units</em></button>)}
+            {!facilities.length && <EmptyState message={noGeography ? 'Register facilities with verified coordinates to see them on the map.' : 'No registered facilities match this location filter.'} />}
+          </div></section>
+        </section>
+        <IntelligenceFacilityDetail detail={detail.data} loading={detail.loading} error={detail.error} />
+        <section className="card intelligence-compare-controls"><div className="card-head"><div><h2>Compare regions</h2><p>Choose two states or districts to compare actual supply signals.</p></div></div><div className="compare-selectors">
+          <div><strong>Region A</strong><IntelligenceSelector label="State" value={leftStateId} options={states.data} allLabel="All states" onChange={value => { setLeftStateId(value); setLeftDistrictId('') }} /><IntelligenceSelector label="District" value={leftDistrictId} options={leftDistricts.data} disabled={!leftStateId || leftDistricts.loading} allLabel="All districts" onChange={setLeftDistrictId} /></div>
+          <div><strong>Region B</strong><IntelligenceSelector label="State" value={rightStateId} options={states.data} allLabel="All states" onChange={value => { setRightStateId(value); setRightDistrictId('') }} /><IntelligenceSelector label="District" value={rightDistrictId} options={rightDistricts.data} disabled={!rightStateId || rightDistricts.loading} allLabel="All districts" onChange={setRightDistrictId} /></div>
+        </div></section>
+        {comparison.loading && <Loading text="Comparing regional records..." />}
+        {comparison.error && <DataError message={comparison.error} />}
+        <IntelligenceComparison comparison={comparison.data} leftLabel={leftDistricts.data.find(row => row.id === leftDistrictId)?.name || states.data.find(row => row.id === leftStateId)?.name || 'Region A'} rightLabel={rightDistricts.data.find(row => row.id === rightDistrictId)?.name || states.data.find(row => row.id === rightStateId)?.name || 'Region B'} />
+      </>}
+    </div>
   )
 }
 
@@ -1916,11 +2253,62 @@ function SettingsPage() {
   useEffect(() => localStorage.setItem('mediguard-organisation', organisation), [organisation])
   useEffect(() => localStorage.setItem('mediguard-environment', environment), [environment])
   return (
-    <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }}>
+    <div className="page-enter">
       <PageHeader title="Settings" description="Configure workspace preferences and network assumptions." />
       <PhotoFeature image="/assets/healthcare-pharmacy-team.jpg" alt="Healthcare professionals coordinating care" label="SECURE WORKSPACE" title="Keep people accountable for supply decisions." description="Workspace preferences are stored locally; approvals remain protected by server-side role checks." to="/reports" action="Review reporting" />
       <div className="settings-grid"><section className="card settings-card"><h2>Workspace</h2><label>Organisation name<input value={organisation} onChange={event => setOrganisation(event.target.value)} maxLength={120} /></label><label>Environment<select value={environment} onChange={event => setEnvironment(event.target.value)}><option>Demonstration</option><option>Development</option></select></label></section><section className="card settings-card"><h2>Intelligence assumptions</h2><label>Safety-stock threshold<div className="range-row"><input type="range" min="0" max="100" value={threshold} onChange={event => setThreshold(Number(event.target.value))} /><strong>{threshold}%</strong></div></label><label>Redistribution review<div className="toggle-row"><span>Mandatory human review</span><button className={`toggle${mandatoryReview ? ' on' : ''}`} role="switch" aria-checked={mandatoryReview} onClick={() => setMandatoryReview(value => !value)}><span /></button></div></label><p className="settings-note">These are local display preferences. Server-side recommendations always require authorised approval.</p></section></div>
-    </motion.div>
+    </div>
+  )
+}
+
+function OnboardingScreen({ user }: { user: CurrentUser }) {
+  const navigate = useNavigate()
+  const isDemo = isDemoEmail(user.email)
+  if (isDemo) return null // demo users always see the full dashboard
+  return (
+    <div className="onboarding-screen">
+      <div className="onboarding-icon"><Building2 size={34} /></div>
+      <h1>Welcome to AUSHADYN, {user.fullName.split(' ')[0]}.</h1>
+      <p>
+        Your workspace is ready. Add your healthcare facility and medicines to begin tracking inventory,
+        forecasting stockouts and exploring redistribution opportunities.
+      </p>
+      <div className="onboarding-actions">
+        <button className="primary" onClick={() => navigate('/facilities')}>
+          <Building2 size={15} /> Add Your First Facility
+        </button>
+        <button className="secondary" onClick={() => navigate('/inventory')}>
+          <Boxes size={15} /> Go to Inventory
+        </button>
+      </div>
+      <div className="onboarding-step-grid">
+        <div className="onboarding-step">
+          <span className="step-num">1</span>
+          <strong>Add a facility</strong>
+          <p>Register your hospital or health centre with its location and contact details.</p>
+        </div>
+        <div className="onboarding-step">
+          <span className="step-num">2</span>
+          <strong>Add medicines</strong>
+          <p>Build your medicine catalogue with generic names, categories and stock thresholds.</p>
+        </div>
+        <div className="onboarding-step">
+          <span className="step-num">3</span>
+          <strong>Record inventory</strong>
+          <p>Enter available quantities, batch numbers and expiry dates for each medicine.</p>
+        </div>
+        <div className="onboarding-step">
+          <span className="step-num">4</span>
+          <strong>Explore the dashboard</strong>
+          <p>Stockout predictions and redistribution suggestions appear once real data exists.</p>
+        </div>
+      </div>
+      <p className="onboarding-note">
+        <strong>No demo data is shown for your account.</strong> Analytics and predictions become available
+        once you have added inventory records with consumption history. This keeps your workspace clean
+        and free from simulated data.
+      </p>
+    </div>
   )
 }
 
@@ -1931,12 +2319,12 @@ function ProtectedApp() {
 export default function App() {
   return (
     <Routes>
-      <Route path="/" element={<HomePage />} />
-      <Route path="/login" element={<Login />} />
-      <Route path="/register" element={<Register />} />
-      <Route path="/forgot-password" element={<ForgotPassword />} />
-      <Route path="/reset-password" element={<ResetPassword />} />
-      <Route path="/*" element={<ProtectedApp />} />
+        <Route path="/" element={<HomePage />} />
+        <Route path="/login" element={<Login />} />
+        <Route path="/register" element={<Register />} />
+        <Route path="/forgot-password" element={<ForgotPassword />} />
+        <Route path="/reset-password" element={<Navigate to="/forgot-password" replace />} />
+        <Route path="/*" element={<ProtectedApp />} />
     </Routes>
   )
 }
