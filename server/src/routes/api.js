@@ -399,7 +399,7 @@ async function generatedPredictions(network, now = new Date(), persist = false) 
           generatedAt: now,
         },
       },
-      { upsert: true, new: true, runValidators: true },
+      { upsert: true, returnDocument: "after", runValidators: true },
     )))
   }
   return results
@@ -1109,7 +1109,7 @@ router.put('/facilities/:facilityId', requireRole('admin'), validateRequest({
   params: z.object({ facilityId: objectId }),
   body: facilityBody.partial().refine(body => Object.keys(body).length > 0, 'At least one field is required'),
 }), asyncRoute(async (req, res) => {
-  const row = await HealthcareFacility.findByIdAndUpdate(req.params.facilityId, req.body, { new: true, runValidators: true })
+  const row = await HealthcareFacility.findByIdAndUpdate(req.params.facilityId, req.body, { returnDocument: "after", runValidators: true })
   if (!row) throw httpError(404, 'Healthcare facility not found')
   return res.json({ id: String(row._id), facilityId: row.facilityId, facilityName: row.facilityName })
 }))
@@ -1823,7 +1823,7 @@ router.post('/procurement/:recommendationId/approve', requireRole('admin'), vali
   const row = await ProcurementRecommendation.findOneAndUpdate(
     { recommendationId: req.params.recommendationId, status: 'Proposed' },
     { $set: { status: 'Approved' } },
-    { new: true, runValidators: true },
+    { returnDocument: "after", runValidators: true },
   )
   if (!row) {
     const exists = await ProcurementRecommendation.exists({ recommendationId: req.params.recommendationId })
@@ -1839,7 +1839,7 @@ router.post('/procurement/:recommendationId/reject', requireRole('admin'), valid
   const row = await ProcurementRecommendation.findOneAndUpdate(
     { recommendationId: req.params.recommendationId, status: 'Proposed' },
     { $set: { status: 'Rejected' } },
-    { new: true, runValidators: true },
+    { returnDocument: "after", runValidators: true },
   )
   if (!row) {
     const exists = await ProcurementRecommendation.exists({ recommendationId: req.params.recommendationId })
