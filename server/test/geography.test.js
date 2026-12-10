@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { HealthcareFacility, State } from '../src/models/index.js'
+import { HealthcareFacility } from '../src/models/index.js'
 import {
   INDIA_DISTRICT_CATALOG,
   INDIA_STATE_CATALOG,
@@ -77,9 +77,6 @@ test('legacy demo migration links only to its known simulated state', () => {
   assert.equal(update.$set.stateId, 'state-record-id')
 })
 
-test('state names receive normalized uniqueness keys before validation', async () => {
-  const state = new State({ code: 'UP', name: ' Uttar Pradesh ' })
-  await state.validate()
-  assert.equal(state.normalizedName, 'uttar pradesh')
-  assert.equal(state.countryCode, 'IN')
+test('state catalogue resolves normalized names before lookup', () => {
+  assert.deepEqual(indiaStateForName(' Uttar Pradesh '), { code: 'UP', name: 'Uttar Pradesh' })
 })
