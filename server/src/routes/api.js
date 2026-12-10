@@ -3,6 +3,7 @@ import rateLimit from 'express-rate-limit'
 import mongoose from 'mongoose'
 import bcrypt from 'bcryptjs'
 import { createHash, randomBytes } from 'node:crypto'
+import { sendPasswordResetOtp } from '../services/emailService.js'
 import { z } from 'zod'
 import {
   AuditEvent,
@@ -91,10 +92,8 @@ const registerBody = z.object({
   facilityId: objectId,
 })
 const resetRequestBody = z.object({ email: z.string().trim().email().max(254) })
-const resetConfirmBody = z.object({
-  token: z.string().trim().min(32).max(256),
-  password: z.string().min(12).max(256),
-})
+const resetVerifyBody = z.object({ email: z.string().trim().email().max(254), otp: z.string().regex(/^\d{6}$/) })
+const resetConfirmBody = z.object({ resetToken: z.string().trim().length(64), password: z.string().min(12).max(256) })
 const inventoryUpdateBody = z.object({
   batchNumber: z.string().trim().min(1).max(100).optional(),
   quantityAvailable: z.number().int().min(0).max(100000000).optional(),
@@ -156,10 +155,17 @@ function httpError(status, message) {
   return error
 }
 
-function requireDevelopmentPasswordReset() {
-  if (process.env.NODE_ENV === 'production' || process.env.PASSWORD_RESET_MODE !== 'development') {
-    throw httpError(503, 'Password recovery is not configured. Contact your administrator.')
-  }
+const passwordResetResponse = { message: 'If an active account matches that email, a verification code has been sent if the account exists.', expiresInSeconds: 300, resendAfterSeconds: 60 }
+const passwordResetRequestBuckets = new Map()
+function enforcePasswordResetRequestLimit(email, ip) {
+  const key = email + ':' + ip; const now = Date.now(); const bucket = passwordResetRequestBuckets.get(key)
+  if (bucket !== undefined && now - bucket.startedAt < 900000 && bucket.count >= 5) throw httpError(429, 'Too many password reset requests. Try again later.')
+  if (bucket === undefined || now - bucket.startedAt >= 900000) passwordResetRequestBuckets.set(key, { startedAt: now, count: 1 }); else bucket.count += 1
+}
+async function issuePasswordResetOtp(user, email) {
+  const otp = String(randomBytes(4).readUInt32BE(0) % 1000000).padStart(6, '0')
+  user.passwordResetOtpHash = createHash('sha256').update(otp).digest('hex'); user.passwordResetOtpExpiresAt = new Date(Date.now() + 300000); user.passwordResetOtpAttempts = 0; user.passwordResetOtpResendAfter = new Date(Date.now() + 60000); await user.save()
+  try { await sendPasswordResetOtp({ email, otp }) } catch (error) { user.passwordResetOtpHash = null; user.passwordResetOtpExpiresAt = null; user.passwordResetOtpAttempts = 0; user.passwordResetOtpResendAfter = null; await user.save(); console.error('Password reset email delivery failed', { reason: error.message }) }
 }
 
 function asyncRoute(handler) {
@@ -393,7 +399,7 @@ async function generatedPredictions(network, now = new Date(), persist = false) 
           generatedAt: now,
         },
       },
-      { upsert: true, new: true, runValidators: true },
+      { upsert: true, returnDocument: "after", runValidators: true },
     )))
   }
   return results
@@ -495,46 +501,11 @@ router.post('/auth/register', loginLimit, validateRequest({ body: registerBody }
   })
 }))
 
-router.post('/auth/password-reset/request', loginLimit, validateRequest({ body: resetRequestBody }), asyncRoute(async (req, res) => {
-  requireDevelopmentPasswordReset()
-  const email = req.body.email.toLowerCase()
-  const user = await User.findOne({ email, active: true }).select('+passwordResetTokenHash +passwordResetExpiresAt')
-  if (user) {
-    const resetToken = randomBytes(32).toString('hex')
-    user.passwordResetTokenHash = createHash('sha256').update(resetToken).digest('hex')
-    user.passwordResetExpiresAt = new Date(Date.now() + 20 * 60 * 1000)
-    await user.save()
-    const frontendUrl = (process.env.FRONTEND_URL || 'http://127.0.0.1:5173').replace(/\/$/, '')
-    console.info(`[development password reset] ${frontendUrl}/reset-password?token=${resetToken} (expires in 20 minutes)`)
-  }
-  return res.status(202).json({
-    message: 'If an active account matches that email, a development reset link is available in the API server console.',
-    deliveryMode: 'development-console',
-  })
-}))
-
-router.post('/auth/password-reset/confirm', loginLimit, validateRequest({ body: resetConfirmBody }), asyncRoute(async (req, res) => {
-  requireDevelopmentPasswordReset()
-  const tokenHash = createHash('sha256').update(req.body.token).digest('hex')
-  const user = await User.findOne({
-    passwordResetTokenHash: tokenHash,
-    passwordResetExpiresAt: { $gt: new Date() },
-    active: true,
-  }).select('_id')
-  if (!user) throw httpError(400, 'Password reset link is invalid or expired')
-  const passwordHash = await bcrypt.hash(req.body.password, 12)
-  const updated = await User.updateOne({
-    _id: user._id,
-    passwordResetTokenHash: tokenHash,
-    passwordResetExpiresAt: { $gt: new Date() },
-    active: true,
-  }, {
-    $set: { passwordHash, passwordResetTokenHash: null, passwordResetExpiresAt: null },
-  })
-  if (updated.modifiedCount !== 1) throw httpError(400, 'Password reset link is invalid or expired')
-  return res.json({ status: 'password-updated' })
-}))
-
+async function handlePasswordResetRequest(req, res) { const email = req.body.email.toLowerCase(); enforcePasswordResetRequestLimit(email, req.ip); const user = await User.findOne({ email, active: true }).select('+passwordResetOtpHash +passwordResetOtpExpiresAt +passwordResetOtpResendAfter'); if (user && (!user.passwordResetOtpResendAfter || user.passwordResetOtpResendAfter <= new Date())) await issuePasswordResetOtp(user, email); return res.status(202).json(passwordResetResponse); }
+router.post('/auth/password-reset/request', validateRequest({ body: resetRequestBody }), asyncRoute(handlePasswordResetRequest));
+router.post('/auth/password-reset/resend', validateRequest({ body: resetRequestBody }), asyncRoute(handlePasswordResetRequest));
+router.post('/auth/password-reset/verify', validateRequest({ body: resetVerifyBody }), asyncRoute(async (req, res) => { const email = req.body.email.toLowerCase(); const user = await User.findOne({ email, active: true }).select('+passwordResetOtpHash +passwordResetOtpExpiresAt +passwordResetTokenHash +passwordResetExpiresAt'); if (!user || !user.passwordResetOtpHash || !user.passwordResetOtpExpiresAt || user.passwordResetOtpExpiresAt <= new Date() || user.passwordResetOtpAttempts >= 5) throw httpError(400, 'Verification code is invalid or expired'); const otpHash = createHash('sha256').update(req.body.otp).digest('hex'); if (otpHash !== user.passwordResetOtpHash) { user.passwordResetOtpAttempts += 1; await user.save(); throw httpError(400, 'Verification code is invalid or expired'); } const resetToken = randomBytes(32).toString('hex'); user.passwordResetTokenHash = createHash('sha256').update(resetToken).digest('hex'); user.passwordResetExpiresAt = new Date(Date.now() + 600000); user.passwordResetOtpHash = null; user.passwordResetOtpExpiresAt = null; user.passwordResetOtpAttempts = 0; user.passwordResetOtpResendAfter = null; await user.save(); return res.json({ resetToken }); }));
+router.post('/auth/password-reset/confirm', validateRequest({ body: resetConfirmBody }), asyncRoute(async (req, res) => { const tokenHash = createHash('sha256').update(req.body.resetToken).digest('hex'); const user = await User.findOne({ passwordResetTokenHash: tokenHash, passwordResetExpiresAt: { $gt: new Date() }, active: true }).select('_id'); if (!user) throw httpError(400, 'Password reset token is invalid or expired'); const passwordHash = await bcrypt.hash(req.body.password, 12); const updated = await User.updateOne({ _id: user._id, passwordResetTokenHash: tokenHash, passwordResetExpiresAt: { $gt: new Date() }, active: true }, { $set: { passwordHash, passwordResetTokenHash: null, passwordResetExpiresAt: null }, $inc: { sessionVersion: 1 } }); if (updated.modifiedCount !== 1) throw httpError(400, 'Password reset token is invalid or expired'); return res.json({ status: 'password-updated', sessionsRevoked: true }); }));
 router.post('/auth/login', loginLimit, validateRequest({
   body: z.object({
     email: z.string().trim().email().max(254),
@@ -1138,7 +1109,7 @@ router.put('/facilities/:facilityId', requireRole('admin'), validateRequest({
   params: z.object({ facilityId: objectId }),
   body: facilityBody.partial().refine(body => Object.keys(body).length > 0, 'At least one field is required'),
 }), asyncRoute(async (req, res) => {
-  const row = await HealthcareFacility.findByIdAndUpdate(req.params.facilityId, req.body, { new: true, runValidators: true })
+  const row = await HealthcareFacility.findByIdAndUpdate(req.params.facilityId, req.body, { returnDocument: "after", runValidators: true })
   if (!row) throw httpError(404, 'Healthcare facility not found')
   return res.json({ id: String(row._id), facilityId: row.facilityId, facilityName: row.facilityName })
 }))
@@ -1852,7 +1823,7 @@ router.post('/procurement/:recommendationId/approve', requireRole('admin'), vali
   const row = await ProcurementRecommendation.findOneAndUpdate(
     { recommendationId: req.params.recommendationId, status: 'Proposed' },
     { $set: { status: 'Approved' } },
-    { new: true, runValidators: true },
+    { returnDocument: "after", runValidators: true },
   )
   if (!row) {
     const exists = await ProcurementRecommendation.exists({ recommendationId: req.params.recommendationId })
@@ -1868,7 +1839,7 @@ router.post('/procurement/:recommendationId/reject', requireRole('admin'), valid
   const row = await ProcurementRecommendation.findOneAndUpdate(
     { recommendationId: req.params.recommendationId, status: 'Proposed' },
     { $set: { status: 'Rejected' } },
-    { new: true, runValidators: true },
+    { returnDocument: "after", runValidators: true },
   )
   if (!row) {
     const exists = await ProcurementRecommendation.exists({ recommendationId: req.params.recommendationId })

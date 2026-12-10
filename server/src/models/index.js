@@ -5,6 +5,24 @@ const { Schema } = mongoose
 const objectId = Schema.Types.ObjectId
 const uuid = () => randomUUID()
 
+const geoPointSchema = new Schema({
+  type: { type: String, enum: ['Point'], required: true },
+  coordinates: {
+    type: [Number],
+    required: true,
+    validate: {
+      validator: values =>
+        Array.isArray(values) &&
+        values.length === 2 &&
+        Number.isFinite(values[0]) &&
+        Number.isFinite(values[1]) &&
+        values[0] >= -180 && values[0] <= 180 &&
+        values[1] >= -90 && values[1] <= 90,
+      message: 'Invalid GeoJSON coordinates',
+    },
+  },
+}, { _id: false })
+
 const facilitySchema = new Schema({
   facilityId: { type: String, unique: true, default: uuid, index: true },
   facilityName: { type: String, required: true, trim: true, maxlength: 160 },
@@ -18,6 +36,7 @@ const facilitySchema = new Schema({
   postalCode: { type: String, default: '', trim: true, maxlength: 20 },
   latitude: { type: Number, min: -90, max: 90 },
   longitude: { type: Number, min: -180, max: 180 },
+  location: { type: geoPointSchema, default: undefined },
   contactInformation: {
     phone: { type: String, default: '', trim: true },
     email: { type: String, default: '', trim: true, lowercase: true },
@@ -162,6 +181,12 @@ const userSchema = new Schema({
   fullName: { type: String, required: true, trim: true, maxlength: 120 },
   email: { type: String, required: true, unique: true, lowercase: true, trim: true, maxlength: 254 },
   passwordHash: { type: String, required: true, select: false },
+  passwordResetOtpHash: { type: String, default: null, select: false },
+  passwordResetOtpExpiresAt: { type: Date, default: null, select: false },
+  passwordResetOtpAttempts: { type: Number, default: 0, min: 0 },
+  passwordResetOtpResendAfter: { type: Date, default: null, select: false },
+  passwordResetTokenHash: { type: String, default: null, select: false },
+  passwordResetExpiresAt: { type: Date, default: null, select: false },
   role: { type: String, enum: ['admin', 'facilityManager'], required: true },
   facilityId: { type: objectId, ref: 'HealthcareFacility', default: null },
   passwordResetTokenHash: { type: String, default: null, select: false },
