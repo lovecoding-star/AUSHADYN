@@ -5,6 +5,33 @@
 AUSHADYN is a full-stack healthcare supply-chain management platform designed to prevent medicine shortages before they happen. It brings inventory levels, demand forecasts, expiry timelines and redistribution opportunities into a single operational workspace — giving healthcare administrators the signals they need to make better supply decisions.
 
 ---
+## 🚀 Live Demo — AUSHADYN
+
+Try the deployed application directly:
+
+| Service | Link |
+|---|---|
+| **AUSHADYN — Live Frontend** | https://aushadyn.vercel.app/ |
+| **India Intelligence Dashboard** | https://aushadyn.vercel.app/india-intelligence |
+| **Backend API** | https://aushadyn.onrender.com |
+| **Backend Health Check** | https://aushadyn.onrender.com/api/health |
+
+### 🔐 Demo Login Credentials
+
+Visit the [AUSHADYN Login Page](https://aushadyn.vercel.app) and use the demo account:
+
+- **Email:** `admin@aushadyn.demo`
+- **Password:** 'AushadynAdmin2026!Secure'.
+
+*These credentials are intended for demonstration purposes.*
+
+### Backend API
+
+The production backend is hosted on Render:
+
+**API Base URL:** https://aushadyn.onrender.com/api
+
+**Health Check:** https://aushadyn.onrender.com/api/health
 
 ## The Problem
 
