@@ -24,7 +24,10 @@ import { analyzeExpiry } from '../services/expiryEngine.js'
 import { generateRedistributionRecommendations } from '../services/redistributionEngine.js'
 import { calculateProcurement } from '../services/procurementEngine.js'
 import { explainPrediction } from '../services/decisionEngine.js'
-
+import {
+  INDIA_STATE_CATALOG,
+  INDIA_DISTRICT_CATALOG,
+} from '../migrations/geography.js'
 const router = Router()
 const objectId = z.string().refine(value => mongoose.isValidObjectId(value), 'Must be a valid MongoDB ObjectId')
 const loginLimit = rateLimit({
@@ -41,6 +44,9 @@ const facilityBody = z.object({
   address: z.string().trim().max(240).optional(),
   city: z.string().trim().min(2).max(100),
   state: z.string().trim().max(100).optional(),
+  stateId: z.string().trim().max(10).optional(),
+  districtId: z.string().trim().max(40).optional(),
+  district: z.string().trim().max(100).optional(),
   postalCode: z.string().trim().max(20).optional(),
   latitude: z.number().min(-90).max(90).optional(),
   longitude: z.number().min(-180).max(180).optional(),
@@ -555,6 +561,401 @@ router.post('/auth/login', loginLimit, validateRequest({
 }))
 
 router.use(authenticate)
+  // India Intelligence: geography location APIs
+
+router.get('/intelligence/locations/states', asyncRoute(async (req, res) => {
+  return res.json(INDIA_STATE_CATALOG.map(state => ({
+    id: state.code,
+    code: state.code,
+    name: state.name,
+  })))
+}))
+
+router.get('/intelligence/locations/districts', asyncRoute(async (req, res) => {
+  const stateId = String(req.query.stateId || '').trim().toUpperCase()
+
+  if (!INDIA_STATE_CATALOG.some(state => state.code === stateId)) {
+    throw httpError(400, 'A valid stateId is required')
+  }
+
+  const districts = INDIA_DISTRICT_CATALOG
+    .filter(district => district.stateCode === stateId)
+    .map(district => ({
+      id: district.code,
+      code: district.code,
+      name: district.name,
+      stateId: district.stateCode,
+    }))
+
+  return res.json(districts)
+}))
+
+router.get('/intelligence/locations/cities', asyncRoute(async (req, res) => {
+  const stateId = String(req.query.stateId || '').trim().toUpperCase()
+  const districtId = String(req.query.districtId || '').trim().toUpperCase()
+
+  const filter = { status: 'active' }
+  
+  if (stateId) filter.stateId = stateId
+  if (districtId) filter.districtId = districtId
+
+  if (req.user.role === 'facilityManager') {
+    filter._id = scopedFacilityId(req, req.user.facilityId)
+  }
+
+  const names = await HealthcareFacility.distinct('city', filter)
+
+  return res.json(
+    names
+      .filter(Boolean)
+      .sort((a, b) => a.localeCompare(b))
+      .map(name => ({ id: name, name }))
+  )
+}))
+
+// India Intelligence: regional and facility summary
+router.get('/intelligence/summary', asyncRoute(async (req, res) => {
+  const now = new Date()
+  const requestedFacilityId = req.query.facilityId
+    ? String(req.query.facilityId)
+    : null
+  const facilityId = scopedFacilityId(req, requestedFacilityId)
+
+  if (facilityId && !mongoose.isValidObjectId(facilityId)) {
+    throw httpError(400, 'Invalid facilityId')
+  }
+
+  const stateId = String(req.query.stateId || '').trim().toUpperCase()
+  const districtId = String(req.query.districtId || '').trim().toUpperCase()
+  const city = String(req.query.city || '').trim()
+
+  const page = Math.max(1, Number.parseInt(req.query.page, 10) || 1)
+  const limit = Math.min(100, Math.max(1, Number.parseInt(req.query.limit, 10) || 100))
+
+  const network = await loadNetwork({ facilityId, now })
+  const predictions = await generatedPredictions(network, now)
+  const expiryRows = toExpiryApi(network, now)
+
+  const facilityIds = network.facilities.map(row => row._id)
+
+  const [procurementRows, redistributionRows] = await Promise.all([
+    ProcurementRecommendation.find({
+      facilityId: { $in: facilityIds },
+      status: { $in: ['Proposed', 'Approved'] },
+    }).lean(),
+    RedistributionRecommendation.find({
+      status: 'Proposed',
+      $or: [
+        { sourceFacilityId: { $in: facilityIds } },
+        { destinationFacilityId: { $in: facilityIds } },
+      ],
+    }).lean(),
+  ])
+
+  const selectedFacilities = network.facilities.filter(facility => {
+    if (stateId && String(facility.stateId || '').toUpperCase() !== stateId) return false
+    if (districtId && String(facility.districtId || '').toUpperCase() !== districtId) return false
+    if (city && String(facility.city || '').toLowerCase() !== city.toLowerCase()) return false
+    return true
+  })
+
+  const selectedIds = new Set(selectedFacilities.map(row => String(row._id)))
+  const selectedRows = network.rows.filter(row => selectedIds.has(String(row.facilityId)))
+  const selectedPredictions = predictions.filter(row => selectedIds.has(String(row.facilityId)))
+  const selectedExpiry = expiryRows.filter(row => selectedIds.has(String(row.facility_id)))
+  const selectedProcurement = procurementRows.filter(row => selectedIds.has(String(row.facilityId)))
+  const selectedRedistribution = redistributionRows.filter(row =>
+    selectedIds.has(String(row.sourceFacilityId))
+    || selectedIds.has(String(row.destinationFacilityId))
+  )
+
+  const facilities = selectedFacilities.map(facility => {
+    const id = String(facility._id)
+    const rows = selectedRows.filter(row => String(row.facilityId) === id)
+    const facilityPredictions = selectedPredictions.filter(row => String(row.facilityId) === id)
+    const facilityExpiry = selectedExpiry.filter(row => String(row.facility_id) === id)
+    const facilityProcurement = selectedProcurement.filter(row => String(row.facilityId) === id)
+
+    const days = facilityPredictions
+      .map(row => row.daysUntilStockout)
+      .filter(value => value !== null && value !== undefined && Number.isFinite(Number(value)))
+
+    const latitude = Number(facility.latitude)
+    const longitude = Number(facility.longitude)
+    const coordinates = facility.location?.coordinates
+
+    const hasCoordinates = Number.isFinite(latitude)
+      && Number.isFinite(longitude)
+      && latitude >= -90 && latitude <= 90
+      && longitude >= -180 && longitude <= 180
+
+    const simulated = ['FAC-A', 'FAC-B', 'FAC-C'].includes(facility.facilityId)
+      || facility.recordStatus === 'simulated'
+      || facility.dataProvenance?.sourceType === 'legacy_seed'
+
+    return {
+      id,
+      facilityId: facility.facilityId,
+      name: facility.facilityName,
+      type: facility.facilityType,
+      address: facility.address || '',
+      city: facility.city || '',
+      state: facility.state || '',
+      postalCode: facility.postalCode || '',
+      status: facility.status,
+      recordStatus: simulated ? 'simulated' : 'unverified',
+      location: hasCoordinates
+        ? { latitude, longitude }
+        : Array.isArray(coordinates) && coordinates.length >= 2
+          ? { latitude: Number(coordinates[1]), longitude: Number(coordinates[0]) }
+          : null,
+      metrics: {
+        totalInventory: rows.reduce((sum, row) => sum + row.currentStock, 0),
+        inventoryRecords: rows.length,
+        medicines: new Set(rows.map(row => String(row.medicineId))).size,
+        critical: facilityPredictions.filter(row => String(row.riskLevel).toLowerCase() === 'critical').length,
+        high: facilityPredictions.filter(row => String(row.riskLevel).toLowerCase() === 'high').length,
+        minimumDaysUntilStockout: days.length ? Math.min(...days) : null,
+        expiringBatches: facilityExpiry.length,
+        expiringUnits: facilityExpiry.reduce((sum, row) => sum + Number(row.quantity_at_expiry_risk || 0), 0),
+        procurementQuantity: facilityProcurement.reduce((sum, row) => sum + Number(row.recommendedPurchaseQuantity || 0), 0),
+        procurementRequirements: facilityProcurement.length,
+        surplusQuantity: 0,
+      },
+    }
+  })
+
+  const start = (page - 1) * limit
+  const total = facilities.length
+
+  return res.json({
+    pagination: {
+      page,
+      limit,
+      total,
+      pages: Math.ceil(total / limit),
+    },
+    regional: {
+      totalInventory: selectedRows.reduce((sum, row) => sum + row.currentStock, 0),
+      critical: selectedPredictions.filter(row => String(row.riskLevel).toLowerCase() === 'critical').length,
+      high: selectedPredictions.filter(row => String(row.riskLevel).toLowerCase() === 'high').length,
+      expiringUnits: selectedExpiry.reduce((sum, row) => sum + Number(row.quantity_at_expiry_risk || 0), 0),
+      surplusQuantity: 0,
+      procurementQuantity: selectedProcurement.reduce((sum, row) => sum + Number(row.recommendedPurchaseQuantity || 0), 0),
+      redistributionOpportunities: selectedRedistribution.length,
+    },
+    facilities: facilities.slice(start, start + limit),
+  })
+}))
+// India Intelligence: individual facility details
+router.get('/intelligence/facilities/:id', asyncRoute(async (req, res) => {
+  const facilityId = String(req.params.id)
+
+  if (!mongoose.isValidObjectId(facilityId)) {
+    throw httpError(400, 'Invalid facility ID')
+  }
+
+  const allowedId = scopedFacilityId(req, facilityId)
+  const now = new Date()
+  const network = await loadNetwork({ facilityId: allowedId, now })
+
+  const facility = network.facilities[0]
+
+  if (!facility) {
+    throw httpError(404, 'Facility not found')
+  }
+
+  const predictions = await generatedPredictions(network, now)
+  const expiryRows = toExpiryApi(network, now)
+
+  const [procurementRows, redistributionRows] = await Promise.all([
+    ProcurementRecommendation.find({
+      facilityId: allowedId,
+      status: { $in: ['Proposed', 'Approved'] },
+    }).lean(),
+    RedistributionRecommendation.find({
+      status: 'Proposed',
+      $or: [
+        { sourceFacilityId: allowedId },
+        { destinationFacilityId: allowedId },
+      ],
+    }).lean(),
+  ])
+
+  const facilityRows = network.rows
+  const simulated = ['FAC-A', 'FAC-B', 'FAC-C'].includes(facility.facilityId)
+    || facility.recordStatus === 'simulated'
+    || facility.dataProvenance?.sourceType === 'legacy_seed'
+
+  const latitude = Number(facility.latitude)
+  const longitude = Number(facility.longitude)
+  const coordinates = facility.location?.coordinates
+
+  const hasCoordinates = Number.isFinite(latitude)
+    && Number.isFinite(longitude)
+    && latitude >= -90 && latitude <= 90
+    && longitude >= -180 && longitude <= 180
+
+  const days = predictions
+    .map(row => row.daysUntilStockout)
+    .filter(value => value !== null && value !== undefined && Number.isFinite(Number(value)))
+
+  const facilityData = {
+    id: String(facility._id),
+    facilityId: facility.facilityId,
+    name: facility.facilityName,
+    type: facility.facilityType,
+    address: facility.address || '',
+    city: facility.city || '',
+    state: facility.state || '',
+    postalCode: facility.postalCode || '',
+    status: facility.status,
+    recordStatus: simulated ? 'simulated' : 'unverified',
+    location: hasCoordinates
+      ? { latitude, longitude }
+      : Array.isArray(coordinates) && coordinates.length >= 2
+        ? { latitude: Number(coordinates[1]), longitude: Number(coordinates[0]) }
+        : null,
+    metrics: {
+      totalInventory: facilityRows.reduce((sum, row) => sum + row.currentStock, 0),
+      inventoryRecords: facilityRows.length,
+      medicines: new Set(facilityRows.map(row => String(row.medicineId))).size,
+      critical: predictions.filter(row => String(row.riskLevel).toLowerCase() === 'critical').length,
+      high: predictions.filter(row => String(row.riskLevel).toLowerCase() === 'high').length,
+      minimumDaysUntilStockout: days.length ? Math.min(...days) : null,
+      expiringBatches: expiryRows.length,
+      expiringUnits: expiryRows.reduce((sum, row) => sum + Number(row.quantity_at_expiry_risk || 0), 0),
+      procurementQuantity: procurementRows.reduce((sum, row) => sum + Number(row.recommendedPurchaseQuantity || 0), 0),
+      procurementRequirements: procurementRows.length,
+      surplusQuantity: 0,
+    },
+  }
+
+  const medicines = facilityRows.map(row => {
+    const prediction = predictionFor(row, now)
+
+    return {
+      medicineId: String(row.medicineId),
+      medicine: row.medicineName,
+      genericName: row.medicine.genericName || '',
+      unit: row.medicine.unit || '',
+      currentStock: row.currentStock,
+      expiredStock: row.expiredStock,
+      dailyDemand: row.dailyDemand,
+      daysUntilStockout: prediction.daysUntilStockout,
+      stockoutDate: dateIso(prediction.predictedStockoutDate),
+      risk: prediction.riskLevel,
+      explanation: prediction.explanation,
+      batches: row.batches.map(batch => ({
+        id: String(batch._id),
+        batchNumber: batch.batchNumber,
+        quantityAvailable: batch.quantityAvailable,
+        expiryDate: dateIso(batch.expiryDate),
+      })),
+    }
+  })
+
+  const procurement = procurementRows.map(row => ({
+    id: row.recommendationId || String(row._id),
+    medicineId: String(row.medicineId),
+    quantity: Number(row.recommendedPurchaseQuantity || 0),
+    status: row.status,
+    requiredDate: row.createdAt
+      ? dateIso(new Date(new Date(row.createdAt).getTime() + Number(row.supplierLeadTime || 0) * 86400000))
+      : null,
+    explanation: row.recommendationReason || '',
+  }))
+
+  const redistribution = redistributionRows.map(row => ({
+    id: row.recommendationId || String(row._id),
+    sourceFacilityId: String(row.sourceFacilityId),
+    destinationFacilityId: String(row.destinationFacilityId),
+    medicineId: String(row.medicineId),
+    quantity: Number(row.suggestedQuantity || 0),
+    status: row.status,
+    explanation: row.recommendationReason || '',
+  }))
+
+  return res.json({
+    facility: facilityData,
+    medicines,
+    procurement,
+    redistribution,
+  })
+}))
+
+// India Intelligence: compare two regions
+router.get('/intelligence/compare', asyncRoute(async (req, res) => {
+  const now = new Date()
+
+  const leftStateId = String(req.query.leftStateId || '').trim().toUpperCase()
+  const leftDistrictId = String(req.query.leftDistrictId || '').trim().toUpperCase()
+  const rightStateId = String(req.query.rightStateId || '').trim().toUpperCase()
+  const rightDistrictId = String(req.query.rightDistrictId || '').trim().toUpperCase()
+
+  if (!leftStateId && !leftDistrictId && !rightStateId && !rightDistrictId) {
+    throw httpError(400, 'Select at least one region to compare')
+  }
+
+  const facilityId = req.user.role === 'facilityManager'
+    ? scopedFacilityId(req, req.user.facilityId)
+    : null
+
+  const network = await loadNetwork({ facilityId, now })
+  const predictions = await generatedPredictions(network, now)
+  const expiryRows = toExpiryApi(network, now)
+  const facilityIds = network.facilities.map(row => row._id)
+
+  const [procurementRows, redistributionRows] = await Promise.all([
+    ProcurementRecommendation.find({
+      facilityId: { $in: facilityIds },
+      status: { $in: ['Proposed', 'Approved'] },
+    }).lean(),
+    RedistributionRecommendation.find({
+      status: 'Proposed',
+      $or: [
+        { sourceFacilityId: { $in: facilityIds } },
+        { destinationFacilityId: { $in: facilityIds } },
+      ],
+    }).lean(),
+  ])
+
+  function summarizeRegion(stateId, districtId) {
+    const facilities = network.facilities.filter(facility => {
+      if (stateId && String(facility.stateId || '').toUpperCase() !== stateId) return false
+      if (districtId && String(facility.districtId || '').toUpperCase() !== districtId) return false
+      return true
+    })
+
+    const ids = new Set(facilities.map(row => String(row._id)))
+    const rows = network.rows.filter(row => ids.has(String(row.facilityId)))
+    const regionPredictions = predictions.filter(row => ids.has(String(row.facilityId)))
+    const regionExpiry = expiryRows.filter(row => ids.has(String(row.facility_id)))
+    const regionProcurement = procurementRows.filter(row => ids.has(String(row.facilityId)))
+    const regionRedistribution = redistributionRows.filter(row =>
+      ids.has(String(row.sourceFacilityId)) || ids.has(String(row.destinationFacilityId))
+    )
+
+    return {
+      facilities: facilities.length,
+      regional: {
+        totalInventory: rows.reduce((sum, row) => sum + row.currentStock, 0),
+        critical: regionPredictions.filter(row => String(row.riskLevel).toLowerCase() === 'critical').length,
+        high: regionPredictions.filter(row => String(row.riskLevel).toLowerCase() === 'high').length,
+        surplusQuantity: 0,
+        procurementQuantity: regionProcurement.reduce(
+          (sum, row) => sum + Number(row.recommendedPurchaseQuantity || 0), 0
+        ),
+        redistributionOpportunities: regionRedistribution.length,
+      },
+    }
+  }
+
+  return res.json({
+    left: summarizeRegion(leftStateId, leftDistrictId),
+    right: summarizeRegion(rightStateId, rightDistrictId),
+  })
+}))
 
 router.get('/auth/me', asyncRoute(async (req, res) => {
   const user = await User.findById(req.user.id).populate('facilityId', 'facilityName')
