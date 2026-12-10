@@ -12,6 +12,9 @@ const facilitySchema = new Schema({
   address: { type: String, default: '', trim: true, maxlength: 240 },
   city: { type: String, required: true, trim: true, maxlength: 100 },
   state: { type: String, default: '', trim: true, maxlength: 100 },
+  stateId: { type: String, default: '', trim: true, index: true },
+  districtId: { type: String, default: '', trim: true, index: true },
+  district: { type: String, default: '', trim: true, maxlength: 100 },
   postalCode: { type: String, default: '', trim: true, maxlength: 20 },
   latitude: { type: Number, min: -90, max: 90 },
   longitude: { type: Number, min: -180, max: 180 },
@@ -21,7 +24,9 @@ const facilitySchema = new Schema({
   },
   status: { type: String, enum: ['active', 'inactive', 'maintenance'], default: 'active', index: true },
 }, { timestamps: true })
+
 facilitySchema.index({ city: 1, status: 1 })
+facilitySchema.index({ stateId: 1, districtId: 1, city: 1, status: 1 })
 
 const medicineSchema = new Schema({
   medicineId: { type: String, unique: true, default: uuid, index: true },
@@ -150,7 +155,7 @@ const transferRequestSchema = new Schema({
   }],
   notes: { type: String, default: '', maxlength: 1200 },
 }, { timestamps: true })
-transferRequestSchema.index({ sourceFacilityId:  1, status: 1, requestedAt: -1 })
+transferRequestSchema.index({ sourceFacilityId: 1, status: 1, requestedAt: -1 })
 transferRequestSchema.index({ destinationFacilityId: 1, status: 1, requestedAt: -1 })
 
 const userSchema = new Schema({
