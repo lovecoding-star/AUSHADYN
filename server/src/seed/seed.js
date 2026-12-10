@@ -97,7 +97,6 @@ async function seed() {
     TransferRequest.deleteMany({}),
     AuditEvent.deleteMany({}),
     Notification.deleteMany({}),
-    User.deleteMany({}),
   ])
 
   const now = new Date()
@@ -313,7 +312,7 @@ async function seed() {
       facilityId: prediction.facilityId,
       title: `${prediction.riskLevel === 'critical' ? 'Critical' : 'High'} stockout risk`,
       message: `${facility.facilityName} has approximately ${prediction.daysUntilStockout.toFixed(1)} days of ${medicine.medicineName} stock at recent consumption.`,
-      severity: prediction.riskLevel,
+      severity: prediction.riskLevel === 'critical' ? 'critical' : 'warning',
     })
   }
   const expiring = expiryRows.find(row => row.daysRemaining >= 0 && row.daysRemaining <= 30)
@@ -343,14 +342,15 @@ async function seed() {
     'FACILITY_MANAGER',
   )
   const users = []
-  if (adminConfig) {
-    users.push({
-      fullName: process.env.ADMIN_NAME || 'Network Administrator',
-      email: adminConfig.email,
-      passwordHash: await bcrypt.hash(adminConfig.password, 12),
-      role: 'admin',
-      active: true,
-    })
+
+ if (adminConfig && !(await User.exists({ email: adminConfig.email }))) {
+   users.push({
+    fullName: process.env.ADMIN_NAME || 'Network Administrator',
+    email: adminConfig.email,
+    passwordHash: await bcrypt.hash(adminConfig.password, 12),
+    role: 'admin',
+    active: true,
+   })
   }
   if (managerConfig) {
     const facilityCode = process.env.FACILITY_MANAGER_FACILITY || 'FAC-A'
